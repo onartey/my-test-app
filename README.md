@@ -223,6 +223,67 @@ Or skip the install and use the console: **EC2 → Instances → bastion-host �
 Once you're in, run `bash`, then `cd ~`, and continue with the `aws-cli` and `kubectl` install commands.
 On the bastion, install [AWS CLI v2](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html), [kubectl](https://docs.aws.amazon.com/eks/latest/userguide/install-kubectl.html), [Helm](https://helm.sh/docs/intro/install/) and Git. Do **not** run `aws configure` there, because the instance role supplies credentials.
 
+
+These steps follow the current AWS and Helm docs for your x86 Ubuntu bastion. Run one block at a time.
+
+Start
+
+bash
+bash
+cd ~
+sudo apt-get update
+
+1. Git (from Ubuntu's own repository)
+
+bash
+sudo apt-get install -y git unzip curl gpg apt-transport-https
+git --version
+
+2. AWS CLI v2 (AWS's command line installer) aws.amazon.com
+
+bash
+curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
+unzip -q awscliv2.zip
+sudo ./aws/install
+aws --version
+
+3. kubectl 1.34 (AWS's EKS build) aws.amazon.com
+
+bash
+curl -O https://s3.us-west-2.amazonaws.com/amazon-eks/1.34.9/2026-07-05/bin/linux/amd64/kubectl
+curl -O https://s3.us-west-2.amazonaws.com/amazon-eks/1.34.9/2026-07-05/bin/linux/amd64/kubectl.sha256
+sha256sum -c kubectl.sha256
+sudo install -m 0755 kubectl /usr/local/bin/kubectl
+kubectl version --client
+
+Continue only if the checksum line says kubectl: OK.
+
+4. Helm (the apt method in Helm's docs, which is community maintained) helm
+
+bash
+curl -fsSL https://packages.buildkite.com/helm-linux/helm-debian/gpgkey | gpg --dearmor | sudo tee /usr/share/keyrings/helm.gpg > /dev/null
+echo "deb [signed-by=/usr/share/keyrings/helm.gpg] https://packages.buildkite.com/helm-linux/helm-debian/any/ any main" | sudo tee /etc/apt/sources.list.d/helm-stable-debian.list
+sudo apt-get update
+sudo apt-get install -y helm
+helm version
+
+5. Connect to the cluster (no aws configure)
+
+bash
+aws sts get-caller-identity
+aws eks update-kubeconfig --region us-east-1 --name terraform-cluster
+kubectl get nodes
+
+The identity should show bastion-ssm-role, and your nodes should be Ready.
+
+If you already installed aws-cli, kubectl or helm with snap, skip those or remove them first (sudo snap remove <name>) so you don't have two copies.
+
+Sources:
+
+AWS CLI install guide
+Amazon EKS: install kubectl
+Helm install guide
+
 Clone your fork, set the Step 0 variables, then:
 
 ```bash
