@@ -226,77 +226,89 @@ On the bastion, install [AWS CLI v2](https://docs.aws.amazon.com/cli/latest/user
 
 These steps follow the current AWS and Helm docs for your x86 Ubuntu bastion. Run one block at a time.
 
-Start
-
-bash
-bash
-cd ~
-sudo apt-get update
-
 Run one block at a time.
 
-Getting started
-bash
+## Getting started
+
+```bash
 bash
 cd ~
 sudo apt-get update
-1. Git
+```
+
+## 1. Git
 
 Installed from Ubuntu's own repository, along with the tools needed later.
 
-bash
+```bash
 sudo apt-get install -y git unzip curl gpg apt-transport-https
 git --version
-2. AWS CLI v2
+```
+
+## 2. AWS CLI v2
 
 Uses AWS's command line installer.
 
-bash
+```bash
 curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
 unzip -q awscliv2.zip
 sudo ./aws/install
 aws --version
-3. kubectl 1.34
+```
+
+## 3. kubectl 1.34
 
 Uses the Amazon EKS build. First download the binary and verify it:
 
-bash
+```bash
 curl -O https://s3.us-west-2.amazonaws.com/amazon-eks/1.34.9/2026-07-05/bin/linux/amd64/kubectl
 curl -O https://s3.us-west-2.amazonaws.com/amazon-eks/1.34.9/2026-07-05/bin/linux/amd64/kubectl.sha256
 sha256sum -c kubectl.sha256
+```
 
-Continue only if the output says kubectl: OK.
+Continue only if the output says `kubectl: OK`.
 
-bash
+```bash
 sudo install -m 0755 kubectl /usr/local/bin/kubectl
 kubectl version --client
-4. Helm
+```
+
+## 4. Helm
 
 Uses the apt method from Helm's docs (the package is community maintained).
 
-bash
+```bash
 curl -fsSL https://packages.buildkite.com/helm-linux/helm-debian/gpgkey | gpg --dearmor | sudo tee /usr/share/keyrings/helm.gpg > /dev/null
 echo "deb [signed-by=/usr/share/keyrings/helm.gpg] https://packages.buildkite.com/helm-linux/helm-debian/any/ any main" | sudo tee /etc/apt/sources.list.d/helm-stable-debian.list
 sudo apt-get update
 sudo apt-get install -y helm
 helm version
-5. Connect to the cluster
-bash
+```
+
+## 5. Connect to the cluster
+
+```bash
 aws sts get-caller-identity
 aws eks update-kubeconfig --region us-east-1 --name terraform-cluster
 kubectl get nodes
+```
 
-The identity should show bastion-ssm-role, and the nodes should be Ready.
+The identity should show `bastion-ssm-role`, and the nodes should be `Ready`.
 
-Troubleshooting
-Problem	Cause	Fix
-unzip: cannot find or open awscliv2.zip	The filename picked up a line break while pasting	mv awscliv2.zip* awscliv2.zip
-sudo: ./aws/install: command not found	You are inside the aws folder	cd ~, then run the command again
-Two copies of a tool	It was also installed with snap	sudo snap remove <name>
-References
-AWS CLI install guide
-Amazon EKS: install kubectl
-Helm install guide
+## Troubleshooting
+
+| Problem | Cause | Fix |
+|---|---|---|
+| `unzip: cannot find or open awscliv2.zip` | The filename picked up a line break while pasting | `mv awscliv2.zip* awscliv2.zip` |
+| `sudo: ./aws/install: command not found` | You are inside the `aws` folder | `cd ~`, then run the command again |
+| Two copies of a tool | It was also installed with snap | `sudo snap remove <name>` |
+
+## References
+
+- [AWS CLI install guide](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html)
+- [Amazon EKS: install kubectl](https://docs.aws.amazon.com/eks/latest/userguide/install-kubectl.html)
+- [Helm install guide](https://helm.sh/docs/intro/install/)
+
 Clone your fork, set the Step 0 variables, then:
 
 ```bash
