@@ -233,32 +233,46 @@ bash
 cd ~
 sudo apt-get update
 
-1. Git (from Ubuntu's own repository)
+Run one block at a time.
+
+Getting started
+bash
+bash
+cd ~
+sudo apt-get update
+1. Git
+
+Installed from Ubuntu's own repository, along with the tools needed later.
 
 bash
 sudo apt-get install -y git unzip curl gpg apt-transport-https
 git --version
+2. AWS CLI v2
 
-2. AWS CLI v2 (AWS's command line installer) aws.amazon.com
+Uses AWS's command line installer.
 
 bash
 curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
 unzip -q awscliv2.zip
 sudo ./aws/install
 aws --version
+3. kubectl 1.34
 
-3. kubectl 1.34 (AWS's EKS build) aws.amazon.com
+Uses the Amazon EKS build. First download the binary and verify it:
 
 bash
 curl -O https://s3.us-west-2.amazonaws.com/amazon-eks/1.34.9/2026-07-05/bin/linux/amd64/kubectl
 curl -O https://s3.us-west-2.amazonaws.com/amazon-eks/1.34.9/2026-07-05/bin/linux/amd64/kubectl.sha256
 sha256sum -c kubectl.sha256
+
+Continue only if the output says kubectl: OK.
+
+bash
 sudo install -m 0755 kubectl /usr/local/bin/kubectl
 kubectl version --client
+4. Helm
 
-Continue only if the checksum line says kubectl: OK.
-
-4. Helm (the apt method in Helm's docs, which is community maintained) helm
+Uses the apt method from Helm's docs (the package is community maintained).
 
 bash
 curl -fsSL https://packages.buildkite.com/helm-linux/helm-debian/gpgkey | gpg --dearmor | sudo tee /usr/share/keyrings/helm.gpg > /dev/null
@@ -266,24 +280,23 @@ echo "deb [signed-by=/usr/share/keyrings/helm.gpg] https://packages.buildkite.co
 sudo apt-get update
 sudo apt-get install -y helm
 helm version
-
-5. Connect to the cluster (no aws configure)
-
+5. Connect to the cluster
 bash
 aws sts get-caller-identity
 aws eks update-kubeconfig --region us-east-1 --name terraform-cluster
 kubectl get nodes
 
-The identity should show bastion-ssm-role, and your nodes should be Ready.
+The identity should show bastion-ssm-role, and the nodes should be Ready.
 
-If you already installed aws-cli, kubectl or helm with snap, skip those or remove them first (sudo snap remove <name>) so you don't have two copies.
-
-Sources:
-
+Troubleshooting
+Problem	Cause	Fix
+unzip: cannot find or open awscliv2.zip	The filename picked up a line break while pasting	mv awscliv2.zip* awscliv2.zip
+sudo: ./aws/install: command not found	You are inside the aws folder	cd ~, then run the command again
+Two copies of a tool	It was also installed with snap	sudo snap remove <name>
+References
 AWS CLI install guide
 Amazon EKS: install kubectl
 Helm install guide
-
 Clone your fork, set the Step 0 variables, then:
 
 ```bash
