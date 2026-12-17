@@ -123,6 +123,7 @@ terraform {
 ```
 
 ---
+# NB: This step is only appliicable to the 0ld c0nfig was practising with during the bashion config but the new eks.tf has the eks accss entry already created,you can check.
 
 ## Step 2: Provision the network, cluster and bastion
 
@@ -176,6 +177,7 @@ terraform {
    terraform plan
    terraform apply
    ```
+# NB: This step is only appliicable to the 0ld c0nfig was practising with during the bashion config but the new eks.tf has the eks accss entry already created,you can check.
 
 4. Give the bastion permission inside Kubernetes using an **EKS access entry** (the current replacement for editing the `aws-auth` ConfigMap):
 
@@ -203,7 +205,22 @@ terraform {
 aws ssm start-session --target <bastion-instance-id>
 sudo su - ubuntu
 ```
+Error? laptop might be missing the **Session Manager plugin**, which the AWS CLI needs to open a session. Install it in this Ubuntu terminal:
 
+```bash
+curl "https://s3.amazonaws.com/session-manager-downloads/plugin/latest/ubuntu_64bit/session-manager-plugin.deb" -o /tmp/session-manager-plugin.deb
+dpkg -i /tmp/session-manager-plugin.deb
+```
+
+Then connect again:
+
+```bash
+aws ssm start-session --target i-0f6641fd413501e3a --region us-east-1
+```
+
+Or skip the install and use the console: **EC2 → Instances → bastion-host → Connect → Session Manager → Connect**.
+
+Once you're in, run `bash`, then `cd ~`, and continue with the `aws-cli` and `kubectl` install commands.
 On the bastion, install [AWS CLI v2](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html), [kubectl](https://docs.aws.amazon.com/eks/latest/userguide/install-kubectl.html), [Helm](https://helm.sh/docs/intro/install/) and Git. Do **not** run `aws configure` there, because the instance role supplies credentials.
 
 Clone your fork, set the Step 0 variables, then:
