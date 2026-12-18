@@ -1,0 +1,20 @@
+# Argo CD Helm values (argocd/values.yaml)
+# Helm uses this file to override Argo CD's defaults. Anything not listed keeps its default.
+
+configs:                                  # Settings that go into Argo CD's own ConfigMaps
+  params:                                 # Startup options for the Argo CD server
+    server.insecure: true                 # Run Argo CD on plain HTTP inside the cluster (TLS ends at the ALB, which handles HTTPS)
+  cm:                                     # "cm" = ConfigMap (argocd-cm)
+    kustomize.buildOptions: "--enable-helm"   # Allow Kustomize to render Helm charts (disabled by default for safety)
+
+server:                                   # Settings for the Argo CD web UI / API server
+  httproute:                              # Gateway API rule that sends web traffic to Argo CD
+    enabled: true                         # Create the HTTPRoute automatically
+    parentRefs:                           # Which Gateway this route attaches to (it must already exist)
+      - name: app-alb-gateway             # Name of the Gateway, backed by the AWS ALB
+        namespace: default                # Namespace where that Gateway lives
+        sectionName: https                # Which listener on the Gateway to use (the HTTPS one)
+    hostnames: ["argocd.samuelnartey.cloud"]  # Domain you type in the browser; your DNS must point it at the ALB
+    rules:                                # How requests are matched and where they go
+      - matches:                          # Conditions a request must meet
+          - path: { type: PathPrefix, value: / }  # Match every URL starting with "/" (i.e. all traffic)

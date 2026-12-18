@@ -1141,7 +1141,114 @@ Every line should show ghcr.io/onartey/microservices-demo/... with your sha-ec1b
    ```
 
 4. Push these files, run `git pull` on the bastion, then:
+## Install Argo CD and Deploy the App (CD) `[Bastion]`
 
+**Why:** Argo CD implements GitOps. Git is the single source of truth, and the cluster is continuously synced to match it.
+
+**Flow:** `Git repo` → `Argo CD` → `Kubernetes cluster` → `ALB` → `your app`
+
+---
+
+### Step 1: Push the files and pull them on the bastion
+
+1. On your local machine, push the new `argocd/` files to GitHub:
+
+```bash
+git add argocd/
+git commit -m "Add Argo CD config"
+git push origin main
+```
+
+2. On the **bastion**, download them:
+
+```bash
+git pull   # Bastion is the machine that talks to the cluster, so it needs its own copy of the files
+```
+
+---
+
+### Step 2: Install Argo CD
+
+```bash
+helm repo add argo https://argoproj.github.io/argo-helm   # Tell Helm where the Argo CD chart lives
+helm repo update argo                                      # Refresh the chart list to get the latest info
+```
+
+```bash
+helm install argo-cd argo/argo-cd -n argocd --create-namespace \
+  --version 9.4.0 -f argocd/values.yaml
+```
+
+| Part | Meaning |
+|---|---|
+| `helm install argo-cd` | Install a release and name it `argo-cd` (this is why the Service is called `argo-cd-argocd-server`) |
+| `argo/argo-cd` | The chart to install, from the `argo` repo added above |
+| `-n argocd` | Install into the `argocd` namespace |
+| `--create-namespace` | Create the namespace if it does not exist yet |
+| `--version 9.4.0` | Pin the chart version so the install is repeatable |
+| `-f argocd/values.yaml` | Use your settings file to override the defaults |
+
+---
+
+### Step 3: Apply the target group config and the application
+
+```bash
+kubectl apply -f argocd/target-grp.yaml                 # Tell the ALB to send traffic straight to Argo CD's pod IPs
+kubectl apply -f argocd/argocd-apps/boutique-app.yaml   # Tell Argo CD: "watch my Git repo and deploy it"
+```
+
+> **Order matters.** Install Argo CD first. The `Application` resource type only exists once Argo CD is running.
+
+---
+
+### Step 4: Get the first admin password
+
+Username: `admin`
+
+```bash
+kubectl -n argocd get secret argocd-initial-admin-secret \
+  -o jsonpath="{.data.password}" | base64 -d; echo
+```
+
+| Part | Meaning |
+|---|---|
+| `argocd-initial-admin-secret` | Secret where Argo CD stored a random password at install time |
+| `jsonpath="{.data.password}"` | Pick out only the password field |
+| `base64 -d` | Secrets are stored base64-encoded, so decode into readable text |
+| `; echo` | Add a new line so the terminal prompt does not stick to the password |
+
+---
+
+### Step 5: Sign in and clean up
+
+1. Open `https://argocd.devopsdock.site` and log in as `admin`.
+2. Change the password: **User Info → Update Password**.
+3. Delete the initial secret so the old password is not left in the cluster:
+
+```bash
+kubectl -n argocd delete secret argocd-initial-admin-secret
+```
+
+---
+
+### Checkpoint
+
+| Check | What it means |
+|---|---|
+| **Synced** | What is in the cluster matches what is in Git |
+| **Healthy** | Pods are running and passing their health checks |
+| `https://app.devopsdock.site` loads | The full chain works: Git → Argo CD → cluster → ALB → app |
+
+---
+
+### Troubleshooting
+
+| Problem | Likely cause and fix |
+|---|---|
+| Page does not load | Hostname in `values.yaml` / `routing.yaml` does not match your DNS record or ALB certificate. Use the **same domain everywhere**. |
+| Target is unhealthy in the ALB | Check `healthCheckPath: /healthz` in `target-grp.yaml` and that the Service name matches (`kubectl -n argocd get svc`). |
+| App stuck on `OutOfSync` or `Unknown` | Argo CD cannot read the repo. If it is private, add credentials under **Settings → Repositories** using a read-only token. |
+| `kustomize build` fails inside Argo CD | Confirm `kustomize.buildOptions: "--enable-helm"` is set in `values.yaml`. |
    ```bash
    helm repo add argo https://argoproj.github.io/argo-helm
    helm repo update argo

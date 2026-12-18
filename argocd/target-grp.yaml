@@ -1,0 +1,15 @@
+# Argo CD target group config (argocd/target-grp.yaml)
+# Tells the AWS ALB how to register Argo CD as a target. Apply it with: kubectl apply -f argocd/target-grp.yaml
+
+apiVersion: gateway.k8s.aws/v1            # API version of the AWS Load Balancer Controller CRD (use v1beta1 if your cluster only supports that)
+kind: TargetGroupConfiguration            # Resource type: settings for the ALB target group (AWS-specific)
+metadata:                                 # Identifying info for this resource
+  name: argo-tg-config                    # Name of this configuration
+  namespace: argocd                       # Must be the same namespace as the Argo CD server Service
+spec:                                     # The actual settings
+  targetReference:                        # Which Kubernetes Service this config applies to
+    name: argo-cd-argocd-server           # Name of the Argo CD server Service (created by the Helm release "argo-cd")
+  defaultConfiguration:                   # Default settings for the target group
+    targetType: ip                        # Send traffic straight to pod IPs instead of EC2 nodes
+    healthCheckConfig:                    # How the ALB checks that Argo CD is healthy
+      healthCheckPath: /healthz           # URL the ALB calls; a healthy response keeps the target in rotation
