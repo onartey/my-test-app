@@ -1,14 +1,31 @@
+# apiVersion: kustomize.config.k8s.io/v1beta1
+# kind: Kustomization
+
+# resources:
+#   - microservices-extra-kube-manifests/HTTProute.yaml
+#   - microservices-extra-kube-manifests/target-grp.yaml
+
+# helmCharts:
+#   - name: onlineboutique
+#     repo: oci://ghcr.io/laxmikantagiri
+#     version: 0.10.4
+#     releaseName: boutique-app
+#     namespace: boutique-app
+#     valuesFile: helm-chart/values.yaml
 apiVersion: kustomize.config.k8s.io/v1beta1
-kind: Kustomization
+kind: Kustomization              # tells Kustomize this file is a build recipe
 
+# Plain YAML files to include in the deployment
 resources:
-  - microservices-extra-kube-manifests/HTTProute.yaml
-  - microservices-extra-kube-manifests/target-grp.yaml
+  - microservices-extra-kube-manifests/routing.yaml   # your Gateway routing (HTTPRoute + TargetGroupConfiguration)
 
+# Global settings for Helm charts
+helmGlobals:
+  chartHome: .                   # look for charts in this repository (the root folder)
+
+# Helm charts to render and include
 helmCharts:
-  - name: onlineboutique
-    repo: oci://ghcr.io/laxmikantagiri
-    version: 0.10.4
-    releaseName: boutique-app
-    namespace: boutique-app
-    valuesFile: helm-chart/values.yaml
+  - name: helm-chart             # folder name of the chart (inside chartHome)
+    releaseName: boutique-app    # name of the Helm release
+    namespace: boutique-app      # namespace the app is installed into
+    valuesFile: helm-chart/values.yaml   # the values file you edited earlier (repository, tag, etc.)

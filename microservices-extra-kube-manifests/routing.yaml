@@ -1,0 +1,28 @@
+# PART 1: Tell the load balancer how to reach the app
+apiVersion: gateway.k8s.aws/v1
+kind: TargetGroupConfiguration   # AWS-specific setting for the ALB's target group
+metadata:
+  name: app-tg-config            # name of this config
+  namespace: boutique-app        # must be the same namespace as the frontend Service
+spec:
+  targetReference:
+    name: frontend               # apply this config to the "frontend" Service
+  defaultConfiguration:
+    targetType: ip               # send traffic straight to pod IPs (not to nodes)
+---
+# PART 2: Route web traffic to the app
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute                  # maps a hostname to a Service
+metadata:
+  name: app-route                # name of this route
+  namespace: boutique-app        # same namespace as the frontend Service
+spec:
+  hostnames: ["samuelnartey.cloud"]   # the web address users will type
+  parentRefs:                    # which Gateway should use this route
+    - name: app-alb-gateway      # name of the Gateway (the ALB)
+      namespace: default         # namespace where the Gateway lives
+      sectionName: https         # attach to the Gateway's "https" listener
+  rules:
+    - backendRefs:               # where the traffic goes
+        - name: frontend         # send it to the "frontend" Service
+          port: 80               # on port 80
