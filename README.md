@@ -666,34 +666,47 @@ If AWS rejects the configuration values, list the accepted fields with `aws eks 
 ## Step 9: Prepare the app configuration [Laptop]
 ### Run these in order
 ---
-''' bash using the copy command to get the details of the helm-chart 
-cd ~/microservice_project
-git clone --depth 1 https://github.com/onartey/my-test-app.git original-repo
-ls original-repo/helm-chart
+## Helm Chart and Kustomize Routing
 
-You should see Chart.yaml, README.md, templates and values.yaml.
-
-Copy only what you are missing
-bash
-cp -r original-repo/helm-chart/templates test-repo/helm-chart/
-cp original-repo/helm-chart/Chart.yaml test-repo/helm-chart/
-'''
----
-
-**Why:** **Helm** templates the application, and **Kustomize** adds your networking files on top without editing the templates.
+**Why:** Helm templates the application, and Kustomize adds your networking files on top without editing the templates.
 
 **How:**
 
-1. In `helm-chart/values.yaml`, edit these existing keys:
+### 1. Prepare the Helm chart
 
-   ```yaml
-   # Copyright 2024 Google LLC
+#### 1.1 Get the chart files from the original repo
+
+Run these in order:
+
+```bash
+cd ~/microservice_project
+git clone --depth 1 https://github.com/onartey/my-test-app.git original-repo
+ls original-repo/helm-chart
+```
+
+You should see `Chart.yaml`, `README.md`, `templates` and `values.yaml`.
+
+Copy only what you are missing:
+
+```bash
+cp -r original-repo/helm-chart/templates test-repo/helm-chart/
+cp original-repo/helm-chart/Chart.yaml test-repo/helm-chart/
+```
+
+> **Note:** Make sure `kustomization.yaml`, the `templates` folder and `Chart.yaml` are all in place, otherwise you will run into issues. (Check Samuel's folders for those details.)
+
+#### 1.2 Edit `helm-chart/values.yaml`
+
+Update these existing keys. The full file is shown below; the only addition at the end is `shoppingAssistantService`.
+
+```yaml
+# Copyright 2024 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#      https://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -746,7 +759,8 @@ serviceAccounts:
   create: true
   # Annotations to add to the service accounts.
   annotations: {}
-  # Annotations to add only for the cartservice app. This allows to follow the least privilege principle where only cartservice needs to connect to external database for example via Workload Identity.
+  # Annotations to add only for the cartservice app. This allows to follow the least privilege principle
+  # where only cartservice needs to connect to external database for example via Workload Identity.
   annotationsOnlyForCartservice: false
 
 networkPolicies:
@@ -764,7 +778,8 @@ authorizationPolicies:
 opentelemetryCollector:
   create: false
   name: opentelemetrycollector
-  # Specifies the project id for the otel collector. If set as "PROJECT_ID" (default value), an initContainer will automatically retrieve the project id value from the metadata server.
+  # Specifies the project id for the otel collector. If set as "PROJECT_ID" (default value),
+  # an initContainer will automatically retrieve the project id value from the metadata server.
   projectId: "PROJECT_ID"
 
 googleCloudOperations:
@@ -839,13 +854,14 @@ frontend:
   name: frontend
   externalService: false
   cymbalBranding: false
-  # One of: local, gcp, aws, azure, onprem, alibaba. When not set, defaults to "local" unless running in GKE, otherwise auto-sets to gcp.
+  # One of: local, gcp, aws, azure, onprem, alibaba.
+  # When not set, defaults to "local" unless running in GKE, otherwise auto-sets to gcp.
   platform: aws
   singleSharedSession: false
   virtualService:
     create: false
     hosts:
-    - "*"
+      - "*"
     gateway:
       name: asm-ingressgateway
       namespace: asm-ingress
@@ -938,10 +954,41 @@ cartDatabase:
 shoppingAssistantService:
   create: false
   name: shoppingassistantservice
-   ```
-#add kustomization.yaml,templates folder and chart.yaml else the you will run into issuees - samuel(check samuels folders for those details.)
+```
 
-2. Create `microservices-extra-kube-manifests/routing.yaml`:
+### 2. Create the routing manifest
+
+Create `microservices-extra-kube-manifests/routing.yaml`:
+
+```yaml
+apiVersion: gateway.k8s.aws/v1
+kind: TargetGroupConfiguration   # tells the ALB to send traffic to pod IPs
+metadata:
+  name: app-tg-config
+  namespace: boutique-app
+spec:
+  targetReference:
+    name: frontend
+  defaultConfiguration:
+    targetType: ip
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute                  # maps a hostname to a Service
+metadata:
+  name: app-route
+  namespace: boutique-app
+spec:
+  hostnames: ["app.devopsdock.site"]
+  parentRefs:
+    - name: app-alb-gateway
+      namespace: default
+      sectionName: https
+  rules:
+    - backendRefs:
+        - name: frontend
+          port: 80
+```
+<!-- 2. Create `microservices-extra-kube-manifests/routing.yaml`:
 
    ```yaml
    apiVersion: gateway.k8s.aws/v1
@@ -970,7 +1017,7 @@ shoppingAssistantService:
        - backendRefs:
            - name: frontend
              port: 80
-   ```
+   ``` -->
 
 3. Replace the root `kustomization.yaml`:
 
