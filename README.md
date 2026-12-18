@@ -664,6 +664,21 @@ If AWS rejects the configuration values, list the accepted fields with `aws eks 
 ---
 
 ## Step 9: Prepare the app configuration [Laptop]
+### Run these in order
+---
+''' bash using the copy command to get the details of the helm-chart 
+cd ~/microservice_project
+git clone --depth 1 https://github.com/onartey/my-test-app.git original-repo
+ls original-repo/helm-chart
+
+You should see Chart.yaml, README.md, templates and values.yaml.
+
+Copy only what you are missing
+bash
+cp -r original-repo/helm-chart/templates test-repo/helm-chart/
+cp original-repo/helm-chart/Chart.yaml test-repo/helm-chart/
+'''
+---
 
 **Why:** **Helm** templates the application, and **Kustomize** adds your networking files on top without editing the templates.
 
@@ -672,12 +687,259 @@ If AWS rejects the configuration values, list the accepted fields with `aws eks 
 1. In `helm-chart/values.yaml`, edit these existing keys:
 
    ```yaml
-   images:
-     repository: ghcr.io/<GITHUB_USER>/microservices-demo
-     tag: sha-<FULL_SHA_FROM_STEP_8>
-   frontend:
-     externalService: false   # the Gateway exposes it instead
+   # Copyright 2024 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Default values for onlineboutique.
+# This is a YAML-formatted file.
+# Declare variables to be passed into your templates.
+
+images:
+  adservice:
+    repository: ghcr.io/onartey/microservices-demo/adservice
+    # Overrides the image tag whose default is the chart appVersion.
+    tag: sha-ec1be7ec97b16698615568775509c30232e9268e
+  cartservice:
+    repository: ghcr.io/onartey/microservices-demo/cartservice
+    tag: sha-ec1be7ec97b16698615568775509c30232e9268e
+  checkoutservice:
+    repository: ghcr.io/onartey/microservices-demo/checkoutservice
+    tag: sha-ec1be7ec97b16698615568775509c30232e9268e
+  currencyservice:
+    repository: ghcr.io/onartey/microservices-demo/currencyservice
+    tag: sha-ec1be7ec97b16698615568775509c30232e9268e
+  emailservice:
+    repository: ghcr.io/onartey/microservices-demo/emailservice
+    tag: sha-ec1be7ec97b16698615568775509c30232e9268e
+  frontend:
+    repository: ghcr.io/onartey/microservices-demo/frontend
+    tag: sha-ec1be7ec97b16698615568775509c30232e9268e
+  loadgenerator:
+    repository: ghcr.io/onartey/microservices-demo/loadgenerator
+    tag: sha-ec1be7ec97b16698615568775509c30232e9268e
+  paymentservice:
+    repository: ghcr.io/onartey/microservices-demo/paymentservice
+    tag: sha-ec1be7ec97b16698615568775509c30232e9268e
+  productcatalogservice:
+    repository: ghcr.io/onartey/microservices-demo/productcatalogservice
+    tag: sha-ec1be7ec97b16698615568775509c30232e9268e
+  recommendationservice:
+    repository: ghcr.io/onartey/microservices-demo/recommendationservice
+    tag: sha-ec1be7ec97b16698615568775509c30232e9268e
+  shippingservice:
+    repository: ghcr.io/onartey/microservices-demo/shippingservice
+    tag: sha-ec1be7ec97b16698615568775509c30232e9268e
+
+serviceAccounts:
+  # Specifies whether service accounts should be created.
+  create: true
+  # Annotations to add to the service accounts.
+  annotations: {}
+  # Annotations to add only for the cartservice app. This allows to follow the least privilege principle where only cartservice needs to connect to external database for example via Workload Identity.
+  annotationsOnlyForCartservice: false
+
+networkPolicies:
+  # Specifies if the NetworkPolicies are created or not. If true, one fine granular NetworkPolicy per app is created.
+  create: false
+
+sidecars:
+  # Specifies if the Sidecars are created or not. If true, one fine granular Sidecar per app is created.
+  create: false
+
+authorizationPolicies:
+  # Specifies if the AuthorizationPolicies are created or not. If true, one fine granular AuthorizationPolicy per app is created.
+  create: false
+
+opentelemetryCollector:
+  create: false
+  name: opentelemetrycollector
+  # Specifies the project id for the otel collector. If set as "PROJECT_ID" (default value), an initContainer will automatically retrieve the project id value from the metadata server.
+  projectId: "PROJECT_ID"
+
+googleCloudOperations:
+  profiler: false
+  tracing: false
+  metrics: false
+
+seccompProfile:
+  enable: false
+  type: RuntimeDefault
+
+securityContext:
+  enable: true
+
+adService:
+  create: true
+  name: adservice
+  resources:
+    requests:
+      cpu: 200m
+      memory: 180Mi
+    limits:
+      cpu: 300m
+      memory: 300Mi
+
+cartService:
+  create: true
+  name: cartservice
+  resources:
+    requests:
+      cpu: 200m
+      memory: 128Mi
+    limits:
+      cpu: 300m
+      memory: 256Mi
+
+checkoutService:
+  create: true
+  name: checkoutservice
+  resources:
+    requests:
+      cpu: 100m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+
+currencyService:
+  create: true
+  name: currencyservice
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+
+emailService:
+  create: true
+  name: emailservice
+  resources:
+    requests:
+      cpu: 100m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+
+frontend:
+  create: true
+  name: frontend
+  externalService: false
+  cymbalBranding: false
+  # One of: local, gcp, aws, azure, onprem, alibaba. When not set, defaults to "local" unless running in GKE, otherwise auto-sets to gcp.
+  platform: aws
+  singleSharedSession: false
+  virtualService:
+    create: false
+    hosts:
+    - "*"
+    gateway:
+      name: asm-ingressgateway
+      namespace: asm-ingress
+      labelKey: asm
+      labelValue: ingressgateway
+  resources:
+    requests:
+      cpu: 100m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+
+loadGenerator:
+  create: true
+  name: loadgenerator
+  checkFrontendInitContainer: true
+  resources:
+    requests:
+      cpu: 300m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+paymentService:
+  create: true
+  name: paymentservice
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+
+productCatalogService:
+  create: true
+  name: productcatalogservice
+  # Specifies an extra latency to any request on productcatalogservice, by default no extra latency.
+  extraLatency: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+
+recommendationService:
+  create: true
+  name: recommendationservice
+  resources:
+    requests:
+      cpu: 100m
+      memory: 220Mi
+    limits:
+      cpu: 200m
+      memory: 450Mi
+
+shippingService:
+  create: true
+  name: shippingservice
+  resources:
+    requests:
+      cpu: 100m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+
+cartDatabase:
+  # Specifies the type of the cartservice's database, could be either redis or spanner.
+  type: redis
+  connectionString: "redis-cart:6379"
+  inClusterRedis:
+    create: true
+    name: redis-cart
+    # Uses the public redis image from Docker Hub, otherwise will use the images.repository.
+    publicRepository: true
+  externalRedisTlsOrigination:
+    enable: false
+    name: exernal-redis-tls-origination
+    endpointAddress: ""
+    endpointPort: ""
+    certificate: ""
+
+# @TODO: This service is not currently available in Helm.
+# https://github.com/GoogleCloudPlatform/microservices-demo/tree/main/kustomize/components/shopping-assistant
+shoppingAssistantService:
+  create: false
+  name: shoppingassistantservice
    ```
+#add kustomization.yaml,templates folder and chart.yaml else the you will run into issuees - samuel(check samuels folders for those details.)
 
 2. Create `microservices-extra-kube-manifests/routing.yaml`:
 
@@ -734,6 +996,32 @@ If AWS rejects the configuration values, list the accepted fields with `aws eks 
    ```bash
    kustomize build --enable-helm . | grep "image:"
    ```
+   kustomize build --enable-helm . | grep "image:"
+
+if you get any error related to kustomiz or helm nstall them below and run the command again
+## Prerequisite: Helm
+
+Kustomize needs the `helm` program to render charts listed under `helmCharts` in `kustomization.yaml`. If you see an error like `helm: executable file not found in $PATH`, install Helm:
+
+```bash
+curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+```
+
+Verify the installation:
+
+```bash
+helm version
+```
+
+If `helm version` prints a version number, the install worked.
+
+If the install fails with a permissions error, run it with `sudo`:
+
+```bash
+curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | sudo bash
+```
+Every line should show ghcr.io/onartey/microservices-demo/... with your sha-ec1be7e... tag.
+
 
 ---
 
@@ -743,6 +1031,8 @@ If AWS rejects the configuration values, list the accepted fields with `aws eks 
 
 **How:**
 
+
+'''
 1. Create `argocd/values.yaml`:
 
    ```yaml
