@@ -1,1 +1,46 @@
+name: Microservices Trigger CI
 
+on:
+  push:
+    branches: [main]
+    paths: ["src/**"]
+  workflow_dispatch:   # manual run that builds everything
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  detect-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      services: ${{ steps.changed.outputs.services }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: changed
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          ALL="adservice cartservice checkoutservice currencyservice emailservice frontend loadgenerator paymentservice productcatalogservice recommendationservice shippingservice"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            LIST="$ALL"
+          else
+            LIST=""
+            for s in $ALL; do
+              git diff --quiet "$BEFORE" "$GITHUB_SHA" -- "src/$s" || LIST="$LIST $s"
+            done
+          fi
+          echo "services=$(echo $LIST | jq -R -c 'split(" ") | map(select(length > 0))')" >> "$GITHUB_OUTPUT"
+
+  build-and-push:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.services != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJson(needs.detect-changes.outputs.services) }}
+    uses: ./.github/workflows/microservice-ci.yaml
+    with:
+      service: ${{ matrix.service }}

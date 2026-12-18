@@ -1,3 +1,4 @@
+HEAD
 .DS_Store
 .eclipse.buildship.core.prefs
 .gradle/
@@ -28,3 +29,19 @@ release/wi-kubernetes-manifests.yaml
 vendor/
 *.pem
 .terraform
+node_modules/
+dist/
+build/
+.env
+coverage/
+.DS_9ddec67e53211abcf2b660402f94c6bee1a6b293
+
+
+
+
+
+
+
+
+
+

@@ -1,1363 +1,1497 @@
-Here's a hands-on Terraform lab that covers modules, `.tfvars`, and workspaces (dev/staging/prod) using a simple AWS resource (S3 bucket) as the practice target. Simple enough to run in under an hour, but touches all the concepts you listed.
 
-## Lab: Multi-Environment Terraform with Modules and Workspaces
+---
+# Production-Style GitOps Microservices on Amazon EKS (Beginner Guide)
 
-**Objective:** Build a reusable Terraform module, parameterize it per environment with `.tfvars`, and use workspaces to manage dev/staging/prod state separately.
+Deploy the 11-service **Online Boutique** shop on AWS using Terraform, Amazon EKS, GitHub Actions, Argo CD, Prometheus, Grafana and the Elastic (ECK) stack.
 
-**Prerequisites:** Terraform installed, AWS CLI configured with a profile that has S3 permissions.
+Adapted from [laxmikantagiri/Production-Grade_GitOps-Driven_Microservices-Demo](https://github.com/laxmikantagiri/Production-Grade_GitOps-Driven_Microservices-Demo). Checked against AWS documentation in December 2026.
 
-### Step 1 — Project structure
+> **Cost warning:** EKS, EC2, NAT gateways, load balancers and EBS volumes are billed while they exist. Set an AWS Budget alert and run [Cleanup](#step-15-cleanup) when you finish.
 
-```
-terraform-lab/
-├── main.tf
-├── variables.tf
-├── outputs.tf
-├── providers.tf
-├── environments/
-│   ├── dev.tfvars
-│   ├── staging.tfvars
-│   └── prod.tfvars
-└── modules/
-    └── s3-bucket/
-        ├── main.tf
-        ├── variables.tf
-        └── outputs.tf
-```
+---
 
-### Step 2 — Build the module (`modules/s3-bucket/`)
+## The big picture
 
-**`modules/s3-bucket/variables.tf`**
-```hcl
-variable "bucket_name" {
-  type = string
-}
-
-variable "environment" {
-  type = string
-}
-
-variable "versioning_enabled" {
-  type    = bool
-  default = false
-}
-
-variable "tags" {
-  type    = map(string)
-  default = {}
-}
+```mermaid
+flowchart LR
+  Dev[Developer] -->|git push| GH[GitHub]
+  GH --> CI[GitHub Actions: build, scan]
+  CI -->|push image| GHCR[GHCR]
+  GHCR --> IU[Argo CD Image Updater]
+  IU -->|commit new tag| GH
+  GH --> Argo[Argo CD]
+  Argo --> EKS[Amazon EKS]
+  User[User] --> R53[Route 53] --> ALB[Application Load Balancer] --> EKS
 ```
 
-**`modules/s3-bucket/main.tf`**
-```hcl
-resource "aws_s3_bucket" "this" {
-  bucket = "${var.bucket_name}-${var.environment}"
+| Service | Language | Job |
+|---|---|---|
+| frontend | Go | Serves the website |
+| cartservice | C# | Stores carts in Redis (the only persisted data) |
+| productcatalogservice | Go | Lists products from a JSON file |
+| currencyservice | Node.js | Converts currencies |
+| paymentservice | Node.js | Mock card payment |
+| shippingservice | Go | Mock shipping quote |
+| emailservice | Python | Mock confirmation email |
+| checkoutservice | Go | Coordinates the order |
+| recommendationservice | Python | Suggests products |
+| adservice | Java | Shows text ads |
+| loadgenerator | Python (Locust) | Creates fake shopper traffic |
 
-  tags = merge(var.tags, {
-    Environment = var.environment
-    ManagedBy   = "terraform"
-  })
-}
+The services talk to each other over **gRPC** (a fast service-to-service protocol).
 
-resource "aws_s3_bucket_versioning" "this" {
-  bucket = aws_s3_bucket.this.id
-  versioning_configuration {
-    status = var.versioning_enabled ? "Enabled" : "Suspended"
-  }
-}
+## Versions used
+
+| Component | Version | Note |
+|---|---|---|
+| Amazon EKS (Kubernetes) | 1.36 | In standard support. 1.33 and 1.34 now cost extra (extended support) |
+| AWS Load Balancer Controller | 3.6.3 | Version used in the AWS user guide |
+| Gateway API CRDs | 1.6.0 | Matches the controller |
+| Terraform | 1.11 or later | Native S3 state locking |
+| trivy-action | 0.35.0 (pinned by SHA) | Most older tags were hijacked in March 2026 |
+| Argo CD chart / Image Updater chart | 9.4.0 / 1.0.5 | From the original project. Check for newer |
+| kube-prometheus-stack | 81.6.3 | From the original project. Check for newer |
+| ECK operator / ECK charts | 3.3.0 / 0.18.0 | From the original project. Check for newer |
+
+To check for newer chart versions: `helm search repo <repo>/<chart> --versions | head`
+
+---
+
+## Step 0: Prepare your laptop
+
+**Why:** These command-line tools are your remote controls for AWS, infrastructure and Kubernetes.
+
+**How:**
+
+1. Install [AWS CLI v2](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html), the [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html), [Terraform](https://developer.hashicorp.com/terraform/install) and Git.
+2. Sign in with **IAM Identity Center** (temporary credentials, safer than long-lived access keys):
+
+   ```bash
+   aws configure sso
+   export AWS_PROFILE=<your-profile-name>
+   aws sts get-caller-identity
+   ```
+
+3. Fork the repository on GitHub, then clone **your fork**:
+
+   ```bash
+   git clone https://github.com/<GITHUB_USER>/Production-Grade_GitOps-Driven_Microservices-Demo.git
+   cd Production-Grade_GitOps-Driven_Microservices-Demo
+   ```
+
+4. Set these variables (repeat in every new terminal, including on the bastion):
+
+   ```bash
+   export AWS_REGION=us-east-1
+   export CLUSTER=test-terraform-cluster   # must match your Terraform
+   export ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+   export DOMAIN=devopsdock.site           # use a domain you own
+   ```
+
+In the YAML files below, replace `devopsdock.site` and `<GITHUB_USER>` with your own values.
+
+---
+
+## Step 1: Create the Terraform remote backend
+
+**Why:** A **remote state backend** keeps Terraform's record of your infrastructure safe, encrypted, versioned and **locked** so two runs cannot corrupt it.
+
+**How:**
+
+```bash
+export TF_BUCKET=devopsdock-tfstate-$ACCOUNT_ID
+
+aws s3api create-bucket --bucket $TF_BUCKET --region us-east-1
+aws s3api put-bucket-versioning --bucket $TF_BUCKET \
+  --versioning-configuration Status=Enabled
 ```
 
-**`modules/s3-bucket/outputs.tf`**
-```hcl
-output "bucket_arn" {
-  value = aws_s3_bucket.this.arn
-}
+New buckets are encrypted and block public access by default. Add this to `terraform/terraform.tf` (merge it into the existing `terraform` block):
 
-output "bucket_id" {
-  value = aws_s3_bucket.this.id
-}
-```
-
-### Step 3 — Root config calling the module
-
-**`providers.tf`**
 ```hcl
 terraform {
-  required_providers {
-    aws = {
-      source  = "hashicorp/aws"
-      version = "~> 5.0"
-    }
-  }
-}
+  required_version = ">= 1.11"
 
-provider "aws" {
-  region = var.aws_region
-}
-```
-
-**`variables.tf`** (root)
-```hcl
-variable "aws_region" {
-  type    = string
-  default = "eu-west-1"
-}
-
-variable "bucket_name" {
-  type = string
-}
-
-variable "environment" {
-  type = string
-}
-
-variable "versioning_enabled" {
-  type    = bool
-  default = false
-}
-```
-
-**`main.tf`** (root)
-```hcl
-module "app_bucket" {
-  source              = "./modules/s3-bucket"
-  bucket_name         = var.bucket_name
-  environment         = var.environment
-  versioning_enabled  = var.versioning_enabled
-  tags = {
-    Project = "terraform-lab"
-    Owner   = "sammy"
+  backend "s3" {
+    bucket       = "devopsdock-tfstate-<ACCOUNT_ID>"
+    key          = "eks/terraform.tfstate"
+    region       = "us-east-1"
+    encrypt      = true
+    use_lockfile = true   # DynamoDB locking is deprecated
   }
 }
 ```
 
-**`outputs.tf`** (root)
-```hcl
-output "bucket_arn" {
-  value = module.app_bucket.bucket_arn
+---
+# NB: This step is only appliicable to the 0ld c0nfig was practising with during the bashion config but the new eks.tf has the eks accss entry already created,you can check.
+
+## Step 2: Provision the network, cluster and bastion
+
+**Why:** **Infrastructure as Code (IaC)** builds the VPC, EKS cluster and admin host the same way every time.
+
+**How:**
+
+1. Check these settings in the `terraform/` files before applying:
+   - Kubernetes version is `1.36`.
+   - The EKS **authentication mode** allows access entries (`API` or `API_AND_CONFIG_MAP`).
+   - The API server endpoint is **private** (public access disabled).
+   - Worker nodes are in private subnets, with enough memory (for example 3 x `t3.large`).
+2. Give the bastion an IAM role for **SSM Session Manager** (shell access with no open SSH port and no key files). If your Terraform does not already do this, add:
+
+   ```hcl
+   resource "aws_iam_role" "bastion" {
+     name = "eks-bastion-role"
+     assume_role_policy = jsonencode({
+       Version   = "2012-10-17"
+       Statement = [{ Effect = "Allow", Action = "sts:AssumeRole",
+                      Principal = { Service = "ec2.amazonaws.com" } }]
+     })
+   }
+
+   resource "aws_iam_role_policy_attachment" "bastion_ssm" {
+     role       = aws_iam_role.bastion.name
+     policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+   }
+
+   resource "aws_iam_role_policy" "bastion_eks" {
+     role = aws_iam_role.bastion.id
+     policy = jsonencode({
+       Version   = "2012-10-17"
+       Statement = [{ Effect = "Allow", Action = "eks:DescribeCluster", Resource = "*" }]
+     })
+   }
+
+   resource "aws_iam_instance_profile" "bastion" {
+     name = "eks-bastion-profile"
+     role = aws_iam_role.bastion.name
+   }
+   ```
+
+   Set `iam_instance_profile = aws_iam_instance_profile.bastion.name` on the bastion instance. Also allow HTTPS (443) from the bastion's security group to the EKS cluster security group.
+
+3. Apply:
+
+   ```bash
+   cd terraform
+   terraform init
+   terraform plan
+   terraform apply
+   ```
+# NB: This step is only appliicable to the 0ld c0nfig was practising with during the bashion config but the new eks.tf has the eks accss entry already created,you can check.
+
+4. Give the bastion permission inside Kubernetes using an **EKS access entry** (the current replacement for editing the `aws-auth` ConfigMap):
+
+   ```bash
+   aws eks create-access-entry --cluster-name $CLUSTER \
+     --principal-arn arn:aws:iam::$ACCOUNT_ID:role/eks-bastion-role
+
+   aws eks associate-access-policy --cluster-name $CLUSTER \
+     --principal-arn arn:aws:iam::$ACCOUNT_ID:role/eks-bastion-role \
+     --policy-arn arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy \
+     --access-scope type=cluster
+   ```
+
+   Cluster admin is fine for a lab. Narrow it in real environments.
+
+---
+
+## Step 3: Connect to the bastion
+
+**Why:** With a private API endpoint, `kubectl` only works from inside the **VPC** (your private AWS network).
+
+**How:**
+
+```bash
+aws ssm start-session --target <bastion-instance-id>
+sudo su - ubuntu
+```
+Error? laptop might be missing the **Session Manager plugin**, which the AWS CLI needs to open a session. Install it in this Ubuntu terminal:
+
+```bash
+curl "https://s3.amazonaws.com/session-manager-downloads/plugin/latest/ubuntu_64bit/session-manager-plugin.deb" -o /tmp/session-manager-plugin.deb
+dpkg -i /tmp/session-manager-plugin.deb
+```
+
+Then connect again:
+
+```bash
+aws ssm start-session --target i-0f6641fd413501e3a --region us-east-1
+```
+
+Or skip the install and use the console: **EC2 → Instances → bastion-host → Connect → Session Manager → Connect**.
+
+Once you're in, run `bash`, then `cd ~`, and continue with the `aws-cli` and `kubectl` install commands.
+On the bastion, install [AWS CLI v2](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html), [kubectl](https://docs.aws.amazon.com/eks/latest/userguide/install-kubectl.html), [Helm](https://helm.sh/docs/intro/install/) and Git. Do **not** run `aws configure` there, because the instance role supplies credentials.
+
+
+These steps follow the current AWS and Helm docs for your x86 Ubuntu bastion. Run one block at a time.
+
+Run one block at a time.
+
+## Getting started
+
+```bash
+bash
+cd ~
+sudo apt-get update
+```
+
+## 1. Git
+
+Installed from Ubuntu's own repository, along with the tools needed later.
+
+```bash
+sudo apt-get install -y git unzip curl gpg apt-transport-https
+git --version
+```
+
+## 2. AWS CLI v2
+
+Uses AWS's command line installer.
+
+```bash
+curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
+unzip -q awscliv2.zip
+sudo ./aws/install
+aws --version
+```
+
+## 3. kubectl 1.34
+
+Uses the Amazon EKS build. First download the binary and verify it:
+
+```bash
+curl -O https://s3.us-west-2.amazonaws.com/amazon-eks/1.34.9/2026-07-05/bin/linux/amd64/kubectl
+curl -O https://s3.us-west-2.amazonaws.com/amazon-eks/1.34.9/2026-07-05/bin/linux/amd64/kubectl.sha256
+sha256sum -c kubectl.sha256
+```
+
+Continue only if the output says `kubectl: OK`.
+
+```bash
+sudo install -m 0755 kubectl /usr/local/bin/kubectl
+kubectl version --client
+```
+
+## 4. Helm
+
+Uses the apt method from Helm's docs (the package is community maintained).
+
+```bash
+curl -fsSL https://packages.buildkite.com/helm-linux/helm-debian/gpgkey | gpg --dearmor | sudo tee /usr/share/keyrings/helm.gpg > /dev/null
+echo "deb [signed-by=/usr/share/keyrings/helm.gpg] https://packages.buildkite.com/helm-linux/helm-debian/any/ any main" | sudo tee /etc/apt/sources.list.d/helm-stable-debian.list
+sudo apt-get update
+sudo apt-get install -y helm
+helm version
+```
+
+## 5. Connect to the cluster
+
+```bash
+aws sts get-caller-identity
+aws eks update-kubeconfig --region us-east-1 --name terraform-cluster
+kubectl get nodes
+```
+
+The identity should show `bastion-ssm-role`, and the nodes should be `Ready`.
+
+## Troubleshooting
+
+| Problem | Cause | Fix |
+|---|---|---|
+| `unzip: cannot find or open awscliv2.zip` | The filename picked up a line break while pasting | `mv awscliv2.zip* awscliv2.zip` |
+| `sudo: ./aws/install: command not found` | You are inside the `aws` folder | `cd ~`, then run the command again |
+| Two copies of a tool | It was also installed with snap | `sudo snap remove <name>` |
+
+## References
+
+- [AWS CLI install guide](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html)
+- [Amazon EKS: install kubectl](https://docs.aws.amazon.com/eks/latest/userguide/install-kubectl.html)
+- [Helm install guide](https://helm.sh/docs/intro/install/)
+
+Clone your fork, set the Step 0 variables, then:
+
+```bash
+aws eks update-kubeconfig --region $AWS_REGION --name $CLUSTER
+kubectl get nodes
+```
+
+**Checkpoint:** every node shows `Ready`.
+
+> From here, **[Laptop]** means run on your laptop and **[Bastion]** means run on the bastion.
+
+---
+
+## Step 4: Set up pod permissions and EKS add-ons [Laptop]
+
+**Why:** **EKS Pod Identity** gives each pod only the AWS permissions it needs, without storing keys in the cluster.
+
+**How:**
+
+1. Install the Pod Identity Agent (skip if Terraform already did):
+
+   ```bash
+   aws eks create-addon --cluster-name $CLUSTER --addon-name eks-pod-identity-agent
+   ```
+
+2. Create a reusable trust policy:
+
+   ```bash
+   cat > trust.json <<'EOF'
+   {
+     "Version": "2012-10-17",
+     "Statement": [{
+       "Effect": "Allow",
+       "Principal": { "Service": "pods.eks.amazonaws.com" },
+       "Action": ["sts:AssumeRole", "sts:TagSession"]
+     }]
+   }
+   EOF
+   ```
+
+3. **Load Balancer Controller role** (lets Kubernetes create AWS load balancers):
+
+   ```bash
+   curl -o iam_policy.json https://raw.githubusercontent.com/kubernetes-sigs/aws-load-balancer-controller/v3.6.3/docs/install/iam_policy.json
+
+   aws iam create-policy --policy-name AWSLoadBalancerControllerIAMPolicy \
+     --policy-document file://iam_policy.json
+
+   aws iam create-role --role-name AmazonEKSLoadBalancerControllerRole \
+     --assume-role-policy-document file://trust.json
+   aws iam attach-role-policy --role-name AmazonEKSLoadBalancerControllerRole \
+     --policy-arn arn:aws:iam::$ACCOUNT_ID:policy/AWSLoadBalancerControllerIAMPolicy
+
+   aws eks create-pod-identity-association --cluster-name $CLUSTER \
+     --namespace kube-system --service-account aws-load-balancer-controller \
+     --role-arn arn:aws:iam::$ACCOUNT_ID:role/AmazonEKSLoadBalancerControllerRole
+   ```
+
+4. **EBS CSI driver** (creates disks for databases such as Elasticsearch):
+
+   ```bash
+   aws iam create-role --role-name EbsCsiPodRole \
+     --assume-role-policy-document file://trust.json
+   aws iam attach-role-policy --role-name EbsCsiPodRole \
+     --policy-arn arn:aws:iam::aws:policy/AmazonEBSCSIDriverPolicyV2
+
+   aws eks create-addon --cluster-name $CLUSTER --addon-name aws-ebs-csi-driver \
+     --pod-identity-associations serviceAccount=ebs-csi-controller-sa,roleArn=arn:aws:iam::$ACCOUNT_ID:role/EbsCsiPodRole
+   ```
+
+5. **Metrics Server** (supplies the CPU figures used for autoscaling):
+
+   ```bash
+   aws eks create-addon --cluster-name $CLUSTER --addon-name metrics-server
+   ```
+
+**Checkpoint:** `aws eks list-addons --cluster-name $CLUSTER` lists all the add-ons.
+
+---
+
+## Step 5: Set up DNS and HTTPS certificate [Laptop]
+
+**Why:** **Route 53** turns your domain name into an address, and **ACM** provides a free TLS certificate for HTTPS.
+
+**How:**
+
+1. If you do not already have a public hosted zone, create one and copy its four name servers to your domain registrar:
+
+   ```bash
+   aws route53 create-hosted-zone --name $DOMAIN --caller-reference $(date +%s)
+   ```
+
+2. In the **ACM console** (same Region as the cluster), request a public certificate for `*.devopsdock.site`.
+3. Choose **DNS validation**, then **Create records in Route 53**.
+4. Wait for the status **Issued** and copy the certificate ARN.
+
+---
+
+## Step 6: Install Gateway API and the Load Balancer Controller [Bastion]
+
+**Why:** **Gateway API** is the newer Kubernetes standard for routing outside traffic, and the controller turns it into a real **Application Load Balancer (ALB)**.
+
+**How:**
+
+1. Install the standard Gateway API **CRDs** (Custom Resource Definitions, which teach Kubernetes new object types):
+
+   ```bash
+   kubectl apply --server-side=true -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.0/standard-install.yaml
+   ```
+
+2. Install the controller. The chart also installs the AWS-specific CRDs:
+
+   ```bash
+   export VPC_ID=$(aws eks describe-cluster --name $CLUSTER \
+     --query cluster.resourcesVpcConfig.vpcId --output text)
+
+   helm repo add eks https://aws.github.io/eks-charts
+   helm repo update eks
+   helm install aws-load-balancer-controller eks/aws-load-balancer-controller \
+     -n kube-system --version 3.6.3 \
+     --set clusterName=$CLUSTER --set region=$AWS_REGION --set vpcId=$VPC_ID \
+     --set serviceAccount.create=true \
+     --set serviceAccount.name=aws-load-balancer-controller
+   ```
+
+3. Create `gateway-api-manifests/gateway.yaml`:
+
+   ```yaml
+   apiVersion: gateway.networking.k8s.io/v1
+   kind: GatewayClass
+   metadata:
+     name: aws-alb-gateway-class
+   spec:
+     controllerName: gateway.k8s.aws/alb
+   ---
+   apiVersion: gateway.k8s.aws/v1
+   kind: LoadBalancerConfiguration
+   metadata:
+     name: app-gw-lbconfig
+     namespace: default
+   spec:
+     scheme: internet-facing
+     # sourceRanges: ["<YOUR_PUBLIC_IP>/32"]   # recommended for a lab
+     listenerConfigurations:
+       - protocolPort: HTTPS:443
+         defaultCertificate: <CERTIFICATE_ARN>
+   ---
+   apiVersion: gateway.networking.k8s.io/v1
+   kind: Gateway
+   metadata:
+     name: app-alb-gateway
+     namespace: default
+   spec:
+     gatewayClassName: aws-alb-gateway-class
+     infrastructure:
+       parametersRef:
+         group: gateway.k8s.aws
+         kind: LoadBalancerConfiguration
+         name: app-gw-lbconfig
+     listeners:
+       - name: http
+         protocol: HTTP
+         port: 80
+         hostname: "*.devopsdock.site"
+         allowedRoutes: { namespaces: { from: All } }
+       - name: https
+         protocol: HTTPS
+         port: 443
+         hostname: "*.devopsdock.site"
+         allowedRoutes: { namespaces: { from: All } }
+   ---
+   # Send all HTTP visitors to HTTPS
+   apiVersion: gateway.networking.k8s.io/v1
+   kind: HTTPRoute
+   metadata:
+     name: https-redirect
+     namespace: default
+   spec:
+     parentRefs:
+       - name: app-alb-gateway
+         sectionName: http
+     rules:
+       - filters:
+           - type: RequestRedirect
+             requestRedirect: { scheme: https, statusCode: 301 }
+   ```
+
+4. Apply and verify:
+
+   ```bash
+   kubectl apply -f gateway-api-manifests/gateway.yaml
+   kubectl get deployment -n kube-system aws-load-balancer-controller
+   kubectl get gateway
+   ```
+
+**Checkpoint:** the controller is `2/2` and the gateway shows `PROGRAMMED: True` (allow a few minutes).
+
+---
+
+## Step 7: Install ExternalDNS [Laptop]
+
+**Why:** **ExternalDNS** creates Route 53 records automatically from your Kubernetes routes.
+
+**How:**
+
+```bash
+ZONE_ID=$(aws route53 list-hosted-zones-by-name --dns-name $DOMAIN \
+  --query 'HostedZones[0].Id' --output text | cut -d/ -f3)
+
+cat > dns-policy.json <<EOF
+{ "Version": "2012-10-17", "Statement": [
+  { "Effect": "Allow",
+    "Action": ["route53:ChangeResourceRecordSets","route53:ListResourceRecordSets","route53:ListTagsForResources"],
+    "Resource": "arn:aws:route53:::hostedzone/$ZONE_ID" },
+  { "Effect": "Allow", "Action": "route53:ListHostedZones", "Resource": "*" }
+]}
+EOF
+
+aws iam create-policy --policy-name AllowExternalDNSUpdates \
+  --policy-document file://dns-policy.json
+aws iam create-role --role-name ExternalDnsPodRole \
+  --assume-role-policy-document file://trust.json
+aws iam attach-role-policy --role-name ExternalDnsPodRole \
+  --policy-arn arn:aws:iam::$ACCOUNT_ID:policy/AllowExternalDNSUpdates
+
+aws eks create-addon --cluster-name $CLUSTER --addon-name external-dns \
+  --pod-identity-associations serviceAccount=external-dns,roleArn=arn:aws:iam::$ACCOUNT_ID:role/ExternalDnsPodRole \
+  --configuration-values "{\"sources\":[\"gateway-httproute\"],\"domainFilters\":[\"$DOMAIN\"]}"
+```
+
+If AWS rejects the configuration values, list the accepted fields with `aws eks describe-addon-configuration` (give it the add-on name and version).
+
+---
+
+## Step 8: Build images with GitHub Actions (CI) [Laptop]
+
+**Why:** **Continuous Integration (CI)** automatically builds, security-scans and publishes a container image whenever code changes.
+
+**How:**
+
+1. Create `.github/workflows/microservice-ci.yaml` (replace the existing file):
+
+   ```yaml
+   name: Microservice CI
+
+   on:
+     workflow_call:
+       inputs:
+         service:
+           required: true
+           type: string
+
+   jobs:
+     build:
+       runs-on: ubuntu-latest
+       steps:
+         - uses: actions/checkout@v4
+         - uses: docker/setup-buildx-action@v3
+         - uses: docker/login-action@v3
+           with:
+             registry: ghcr.io
+             username: ${{ github.actor }}
+             password: ${{ secrets.GITHUB_TOKEN }}
+
+         - name: Set image name and build folder
+           env:
+             SERVICE: ${{ inputs.service }}
+           run: |
+             OWNER=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+             echo "IMAGE=ghcr.io/$OWNER/microservices-demo/$SERVICE:sha-$GITHUB_SHA" >> "$GITHUB_ENV"
+             DIR="src/$SERVICE"
+             if [ "$SERVICE" = "cartservice" ]; then DIR="src/cartservice/src"; fi
+             echo "DIR=$DIR" >> "$GITHUB_ENV"
+
+         - name: Build image
+           uses: docker/build-push-action@v6
+           with:
+             context: ${{ env.DIR }}
+             load: true
+             tags: ${{ env.IMAGE }}
+             cache-from: type=gha,scope=${{ inputs.service }}
+             cache-to: type=gha,mode=max,scope=${{ inputs.service }}
+
+         - name: Scan image with Trivy
+           uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+           with:
+             image-ref: ${{ env.IMAGE }}
+             severity: HIGH,CRITICAL
+             exit-code: "0"   # set to "1" to block vulnerable images
+
+         - name: Push image
+           run: docker push "$IMAGE"
+   ```
+
+2. Create `.github/workflows/ci-trigger.yaml`:
+
+   ```yaml
+   name: Microservices Trigger CI
+
+   on:
+     push:
+       branches: [main]
+       paths: ["src/**"]
+     workflow_dispatch:   # manual run that builds everything
+
+   permissions:
+     contents: read
+     packages: write
+
+   jobs:
+     detect-changes:
+       runs-on: ubuntu-latest
+       outputs:
+         services: ${{ steps.changed.outputs.services }}
+       steps:
+         - uses: actions/checkout@v4
+           with:
+             fetch-depth: 0
+         - id: changed
+           env:
+             BEFORE: ${{ github.event.before }}
+           run: |
+             ALL="adservice cartservice checkoutservice currencyservice emailservice frontend loadgenerator paymentservice productcatalogservice recommendationservice shippingservice"
+             if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+               LIST="$ALL"
+             else
+               LIST=""
+               for s in $ALL; do
+                 git diff --quiet "$BEFORE" "$GITHUB_SHA" -- "src/$s" || LIST="$LIST $s"
+               done
+             fi
+             echo "services=$(echo $LIST | jq -R -c 'split(" ") | map(select(length > 0))')" >> "$GITHUB_OUTPUT"
+
+     build-and-push:
+       needs: detect-changes
+       if: needs.detect-changes.outputs.services != '[]'
+       strategy:
+         fail-fast: false
+         matrix:
+           service: ${{ fromJson(needs.detect-changes.outputs.services) }}
+       uses: ./.github/workflows/microservice-ci.yaml
+       with:
+         service: ${{ matrix.service }}
+   ```
+
+3. Commit and push. In GitHub, open **Actions**, enable workflows on your fork, then run **Microservices Trigger CI** manually.
+4. In each package's settings: make it **Public** (so EKS can pull it) and confirm your repository has **Write** access.
+
+**Checkpoint:** 11 images appear under your GitHub **Packages**. Note the `sha-...` tag.
+
+> **Security note:** tags can be moved by attackers. Pin every third-party action to a full commit SHA in real projects.
+
+---
+
+## Step 9: Prepare the app configuration [Laptop]
+
+**Why:** **Helm** templates the application, and **Kustomize** adds your networking files on top without editing the templates.
+
+**How:**
+
+1. In `helm-chart/values.yaml`, edit these existing keys:
+
+   ```yaml
+   images:
+     repository: ghcr.io/<GITHUB_USER>/microservices-demo
+     tag: sha-<FULL_SHA_FROM_STEP_8>
+   frontend:
+     externalService: false   # the Gateway exposes it instead
+   ```
+
+2. Create `microservices-extra-kube-manifests/routing.yaml`:
+
+   ```yaml
+   apiVersion: gateway.k8s.aws/v1
+   kind: TargetGroupConfiguration   # tells the ALB to send traffic to pod IPs
+   metadata:
+     name: app-tg-config
+     namespace: boutique-app
+   spec:
+     targetReference:
+       name: frontend
+     defaultConfiguration:
+       targetType: ip
+   ---
+   apiVersion: gateway.networking.k8s.io/v1
+   kind: HTTPRoute                  # maps a hostname to a Service
+   metadata:
+     name: app-route
+     namespace: boutique-app
+   spec:
+     hostnames: ["app.devopsdock.site"]
+     parentRefs:
+       - name: app-alb-gateway
+         namespace: default
+         sectionName: https
+     rules:
+       - backendRefs:
+           - name: frontend
+             port: 80
+   ```
+
+3. Replace the root `kustomization.yaml`:
+
+   ```yaml
+   apiVersion: kustomize.config.k8s.io/v1beta1
+   kind: Kustomization
+
+   resources:
+     - microservices-extra-kube-manifests/routing.yaml
+
+   helmGlobals:
+     chartHome: .        # use the chart stored in this repository
+
+   helmCharts:
+     - name: helm-chart
+       releaseName: boutique-app
+       namespace: boutique-app
+       valuesFile: helm-chart/values.yaml
+   ```
+
+4. Test it if you have Kustomize installed, then commit and push:
+
+   ```bash
+   kustomize build --enable-helm . | grep "image:"
+   ```
+
+---
+
+## Step 10: Install Argo CD and deploy (CD) [Bastion]
+
+**Why:** **Argo CD** implements **GitOps**: Git is the single source of truth, and the cluster is continuously synced to match it.
+
+**How:**
+
+1. Create `argocd/values.yaml`:
+
+   ```yaml
+   configs:
+     params:
+       server.insecure: true   # TLS ends at the ALB
+     cm:
+       kustomize.buildOptions: "--enable-helm"
+   server:
+     httproute:
+       enabled: true
+       parentRefs:
+         - name: app-alb-gateway
+           namespace: default
+           sectionName: https
+       hostnames: ["argocd.devopsdock.site"]
+       rules:
+         - matches:
+             - path: { type: PathPrefix, value: / }
+   ```
+
+2. Create `argocd/target-grp.yaml`:
+
+   ```yaml
+   apiVersion: gateway.k8s.aws/v1
+   kind: TargetGroupConfiguration
+   metadata:
+     name: argo-tg-config
+     namespace: argocd
+   spec:
+     targetReference:
+       name: argo-cd-argocd-server
+     defaultConfiguration:
+       targetType: ip
+       healthCheckConfig:
+         healthCheckPath: /healthz
+   ```
+
+3. Create `argocd/argocd-apps/boutique-app.yaml`:
+
+   ```yaml
+   apiVersion: argoproj.io/v1alpha1
+   kind: Application
+   metadata:
+     name: boutique-app
+     namespace: argocd
+   spec:
+     project: default
+     source:
+       repoURL: https://github.com/<GITHUB_USER>/Production-Grade_GitOps-Driven_Microservices-Demo.git
+       targetRevision: main
+       path: .
+     destination:
+       server: https://kubernetes.default.svc
+       namespace: boutique-app
+     syncPolicy:
+       automated: { prune: true, selfHeal: true }
+       syncOptions: ["CreateNamespace=true"]
+   ```
+
+4. Push these files, run `git pull` on the bastion, then:
+
+   ```bash
+   helm repo add argo https://argoproj.github.io/argo-helm
+   helm repo update argo
+   helm install argo-cd argo/argo-cd -n argocd --create-namespace \
+     --version 9.4.0 -f argocd/values.yaml
+   kubectl apply -f argocd/target-grp.yaml
+   kubectl apply -f argocd/argocd-apps/boutique-app.yaml
+   ```
+
+5. Get the first password (username `admin`):
+
+   ```bash
+   kubectl -n argocd get secret argocd-initial-admin-secret \
+     -o jsonpath="{.data.password}" | base64 -d; echo
+   ```
+
+6. Sign in at `https://argocd.devopsdock.site`, change the password, then delete that initial secret.
+
+**Checkpoint:** the app is **Synced** and **Healthy**, and `https://app.devopsdock.site` loads.
+
+---
+
+## Step 11: Connect CI to CD with Image Updater [Bastion]
+
+**Why:** **Argo CD Image Updater** spots new image tags and commits them to Git, so releases need no manual `kubectl`.
+
+**How:**
+
+1. In GitHub, create a **fine-grained token** for this repository only, with **Contents: Read and write**.
+2. Store it as a Kubernetes Secret and install the updater:
+
+   ```bash
+   read -s GITHUB_PAT   # paste the token, press Enter
+
+   kubectl -n argocd create secret generic git-creds \
+     --from-literal=username=<GITHUB_USER> \
+     --from-literal=password="$GITHUB_PAT"
+
+   helm install argocd-image-updater argo/argocd-image-updater \
+     -n argocd --version 1.0.5
+   ```
+
+3. Create `argocd/image-updater.yaml`:
+
+   ```yaml
+   apiVersion: argocd-image-updater.argoproj.io/v1alpha1
+   kind: ImageUpdater
+   metadata:
+     name: boutique-image-updater
+     namespace: argocd
+   spec:
+     commonUpdateSettings:
+       updateStrategy: newest-build
+       allowTags: "regexp:^sha-[a-f0-9]{40}$"
+     applicationRefs:
+       - namePattern: "boutique-app"
+         writeBackConfig:
+           method: "git:secret:argocd/git-creds"
+           gitConfig:
+             branch: main
+             writeBackTarget: kustomization
+         images:
+           - { alias: adservice, imageName: ghcr.io/<GITHUB_USER>/microservices-demo/adservice }
+           - { alias: cartservice, imageName: ghcr.io/<GITHUB_USER>/microservices-demo/cartservice }
+           - { alias: checkoutservice, imageName: ghcr.io/<GITHUB_USER>/microservices-demo/checkoutservice }
+           - { alias: currencyservice, imageName: ghcr.io/<GITHUB_USER>/microservices-demo/currencyservice }
+           - { alias: emailservice, imageName: ghcr.io/<GITHUB_USER>/microservices-demo/emailservice }
+           - { alias: frontend, imageName: ghcr.io/<GITHUB_USER>/microservices-demo/frontend }
+           - { alias: loadgenerator, imageName: ghcr.io/<GITHUB_USER>/microservices-demo/loadgenerator }
+           - { alias: paymentservice, imageName: ghcr.io/<GITHUB_USER>/microservices-demo/paymentservice }
+           - { alias: productcatalogservice, imageName: ghcr.io/<GITHUB_USER>/microservices-demo/productcatalogservice }
+           - { alias: recommendationservice, imageName: ghcr.io/<GITHUB_USER>/microservices-demo/recommendationservice }
+           - { alias: shippingservice, imageName: ghcr.io/<GITHUB_USER>/microservices-demo/shippingservice }
+   ```
+
+4. Apply it and watch the logs:
+
+   ```bash
+   kubectl apply -f argocd/image-updater.yaml
+   kubectl logs -n argocd -l app.kubernetes.io/name=argocd-image-updater -f
+   ```
+
+**Checkpoint:** change something in `src/frontend`, push, and watch: Actions builds, a new commit appears in Git, Argo CD rolls out the image.
+
+> Run `git pull` before your next push, because the updater commits to `main`.
+
+---
+
+## Step 12: Monitoring and alerts [Bastion]
+
+**Why:** **Prometheus** collects metrics, **Grafana** graphs them and **Alertmanager** tells you in Slack when something breaks.
+
+We install monitoring and logging with Helm, outside Argo CD, so app deployers cannot quietly change them.
+
+**How:**
+
+1. At [api.slack.com/apps](https://api.slack.com/apps): create an app, enable **Incoming Webhooks**, add one to `#alertmanager` and copy the URL. Never commit this URL.
+2. Store it:
+
+   ```bash
+   kubectl create namespace monitoring
+   read -s SLACK_URL
+   kubectl -n monitoring create secret generic alertmanager-slack-webhook \
+     --from-literal=slack-webhook-url="$SLACK_URL"
+   ```
+
+3. Create `observability/helm-values/monitoring.yaml`:
+
+   ```yaml
+   # EKS manages these, so Prometheus cannot scrape them
+   kubeControllerManager: { enabled: false }
+   kubeScheduler: { enabled: false }
+   kubeEtcd: { enabled: false }
+
+   alertmanager:
+     alertmanagerSpec:
+       secrets: [alertmanager-slack-webhook]
+     config:
+       global:
+         resolve_timeout: 5m
+       route:
+         group_by: [namespace]
+         group_wait: 30s          # collect alerts before the first message
+         group_interval: 5m       # wait before sending group updates
+         repeat_interval: 12h     # remind while still firing
+         receiver: slack
+         routes:
+           - receiver: "null"
+             matchers: ['alertname = "Watchdog"']
+       receivers:
+         - name: "null"
+         - name: slack
+           slack_configs:
+             - api_url_file: /etc/alertmanager/secrets/alertmanager-slack-webhook/slack-webhook-url
+               channel: "#alertmanager"
+               send_resolved: true
+   ```
+
+4. Create `observability/routes-monitoring.yaml`:
+
+   ```yaml
+   apiVersion: gateway.networking.k8s.io/v1
+   kind: HTTPRoute
+   metadata: { name: grafana-route, namespace: monitoring }
+   spec:
+     hostnames: ["grafana.devopsdock.site"]
+     parentRefs: [{ name: app-alb-gateway, namespace: default, sectionName: https }]
+     rules:
+       - backendRefs: [{ name: kube-prometheus-stack-grafana, port: 80 }]
+   ---
+   apiVersion: gateway.k8s.aws/v1
+   kind: TargetGroupConfiguration
+   metadata: { name: grafana-tg-config, namespace: monitoring }
+   spec:
+     targetReference: { name: kube-prometheus-stack-grafana }
+     defaultConfiguration:
+       targetType: ip
+       healthCheckConfig: { healthCheckPath: /api/health }
+   ---
+   apiVersion: gateway.networking.k8s.io/v1
+   kind: HTTPRoute
+   metadata: { name: prometheus-route, namespace: monitoring }
+   spec:
+     hostnames: ["prometheus.devopsdock.site"]
+     parentRefs: [{ name: app-alb-gateway, namespace: default, sectionName: https }]
+     rules:
+       - backendRefs: [{ name: kube-prometheus-stack-prometheus, port: 9090 }]
+   ---
+   apiVersion: gateway.k8s.aws/v1
+   kind: TargetGroupConfiguration
+   metadata: { name: prometheus-tg-config, namespace: monitoring }
+   spec:
+     targetReference: { name: kube-prometheus-stack-prometheus }
+     defaultConfiguration:
+       targetType: ip
+       healthCheckConfig: { healthCheckPath: /-/healthy }
+   ```
+
+   > **Warning:** Prometheus has no login. Use `sourceRanges` (Step 6) to limit access to your IP, or leave out its route.
+
+5. Install and expose:
+
+   ```bash
+   helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+   helm repo update prometheus-community
+   helm upgrade -i kube-prometheus-stack prometheus-community/kube-prometheus-stack \
+     -n monitoring --version 81.6.3 -f observability/helm-values/monitoring.yaml
+   kubectl apply -f observability/routes-monitoring.yaml
+   ```
+
+6. Get the Grafana `admin` password:
+
+   ```bash
+   kubectl -n monitoring get secret kube-prometheus-stack-grafana \
+     -o jsonpath="{.data.admin-password}" | base64 -d; echo
+   ```
+
+**Checkpoint:** Grafana dashboards show data and alerts reach Slack.
+
+---
+
+## Step 13: Centralised logging [Bastion]
+
+**Why:** **Filebeat** ships logs from every node, **Elasticsearch** stores and indexes them, and **Kibana** lets you search them.
+
+**How:**
+
+1. Create `observability/storageclass.yaml` (a **StorageClass** tells Kubernetes what kind of disk to create):
+
+   ```yaml
+   apiVersion: storage.k8s.io/v1
+   kind: StorageClass
+   metadata:
+     name: ebs-gp3
+     annotations:
+       storageclass.kubernetes.io/is-default-class: "true"
+   provisioner: ebs.csi.aws.com
+   parameters:
+     type: gp3
+     encrypted: "true"
+   reclaimPolicy: Delete
+   volumeBindingMode: WaitForFirstConsumer
+   ```
+
+2. Install the **ECK operator** (software that manages Elastic components for you) and Elasticsearch:
+
+   ```bash
+   kubectl apply -f observability/storageclass.yaml
+   kubectl create namespace logging
+   helm repo add elastic https://helm.elastic.co
+   helm repo update elastic
+   helm install eck-operator elastic/eck-operator -n logging --version 3.3.0
+   helm install eck-elasticsearch elastic/eck-elasticsearch -n logging --version 0.18.0
+   kubectl get elasticsearch -n logging   # wait for green
+   ```
+
+3. Create `observability/helm-values/filebeat.yaml`. It runs as a **DaemonSet** (one pod per node):
+
+   ```yaml
+   version: 9.3.0
+   type: filebeat
+   elasticsearchRef: { name: eck-elasticsearch, namespace: logging }
+
+   daemonSet:
+     podTemplate:
+       spec:
+         serviceAccount: elastic-beat-filebeat
+         automountServiceAccountToken: true
+         dnsPolicy: ClusterFirstWithHostNet
+         hostNetwork: true
+         containers:
+           - name: filebeat
+             securityContext: { runAsUser: 0 }
+             env:
+               - name: NODE_NAME
+                 valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+             volumeMounts:
+               - { name: varlogcontainers, mountPath: /var/log/containers }
+               - { name: varlogpods, mountPath: /var/log/pods }
+         volumes:
+           - { name: varlogcontainers, hostPath: { path: /var/log/containers } }
+           - { name: varlogpods, hostPath: { path: /var/log/pods } }
+
+   config:
+     filebeat:
+       autodiscover:
+         providers:
+           - type: kubernetes
+             node: ${NODE_NAME}
+             hints:
+               enabled: true
+               default_config:
+                 type: filestream
+                 id: kubernetes-container-logs-${data.kubernetes.container.id}
+                 paths: ["/var/log/containers/*${data.kubernetes.container.id}.log"]
+                 parsers: [{ container: {} }]
+                 prospector.scanner: { fingerprint.enabled: true, symlinks: true }
+                 file_identity.fingerprint: {}
+     processors:
+       - add_cloud_metadata: {}
+       - add_host_metadata: {}
+
+   serviceAccount: { name: elastic-beat-filebeat, namespace: logging }
+   clusterRole:
+     name: elastic-beat-autodiscover
+     rules:
+       - { apiGroups: [""], resources: [events, pods, namespaces, nodes], verbs: [get, watch, list] }
+       - { apiGroups: [apps], resources: [replicasets], verbs: [get, watch, list] }
+       - { apiGroups: [batch], resources: [jobs], verbs: [get, watch, list] }
+   clusterRoleBinding:
+     name: elastic-beat-autodiscover-binding
+     subjects:
+       - { kind: ServiceAccount, name: elastic-beat-filebeat, namespace: logging }
+     roleRef: { kind: ClusterRole, name: elastic-beat-autodiscover, apiGroup: rbac.authorization.k8s.io }
+   ```
+
+4. Install Filebeat and Kibana:
+
+   ```bash
+   helm install eck-beats elastic/eck-beats -n logging --version 0.18.0 \
+     -f observability/helm-values/filebeat.yaml
+   helm install eck-kibana elastic/eck-kibana -n logging --version 0.18.0 \
+     --set elasticsearchRef.name=eck-elasticsearch
+   ```
+
+5. Create `observability/routes-kibana.yaml` and apply it:
+
+   ```yaml
+   apiVersion: gateway.networking.k8s.io/v1
+   kind: HTTPRoute
+   metadata: { name: kibana-route, namespace: logging }
+   spec:
+     hostnames: ["kibana.devopsdock.site"]
+     parentRefs: [{ name: app-alb-gateway, namespace: default, sectionName: https }]
+     rules:
+       - backendRefs: [{ name: eck-kibana-kb-http, port: 5601 }]
+   ---
+   apiVersion: gateway.k8s.aws/v1
+   kind: TargetGroupConfiguration
+   metadata: { name: kibana-tg-config, namespace: logging }
+   spec:
+     targetReference: { name: eck-kibana-kb-http }
+     defaultConfiguration:
+       targetType: ip
+       protocol: HTTPS            # ECK serves Kibana over TLS
+       healthCheckConfig:
+         healthCheckProtocol: HTTPS
+         healthCheckPath: /login
+   ```
+
+   ```bash
+   kubectl apply -f observability/routes-kibana.yaml
+   ```
+
+6. Get the `elastic` user's password:
+
+   ```bash
+   kubectl -n logging get secret eck-elasticsearch-es-elastic-user \
+     -o go-template='{{.data.elastic | base64decode}}'; echo
+   ```
+
+**Checkpoint:** in Kibana **Discover** (create a `filebeat-*` data view if asked), filter `kubernetes.namespace : "boutique-app"`.
+
+---
+
+## Step 14: Autoscaling
+
+**Why:** A **Horizontal Pod Autoscaler (HPA)** adds pods when CPU load rises and removes them when it falls.
+
+**How:**
+
+1. **[Laptop]** Create `microservices-extra-kube-manifests/frontend-hpa.yaml`:
+
+   ```yaml
+   apiVersion: autoscaling/v2
+   kind: HorizontalPodAutoscaler
+   metadata:
+     name: frontend-hpa
+     namespace: boutique-app
+   spec:
+     scaleTargetRef:
+       apiVersion: apps/v1
+       kind: Deployment
+       name: frontend
+     minReplicas: 1
+     maxReplicas: 6
+     metrics:
+       - type: Resource
+         resource:
+           name: cpu
+           target: { type: Utilization, averageUtilization: 50 }
+   ```
+
+2. Add it under `resources:` in `kustomization.yaml`, then commit and push. Do not use `kubectl edit`, because Argo CD will revert it.
+3. **[Bastion]** Watch:
+
+   ```bash
+   kubectl top pods -n boutique-app
+   kubectl get hpa -n boutique-app -w
+   ```
+
+To force scaling for a quick demo, set the target to `5` in Git, then change it back. Repeat the file for `cartservice`, `checkoutservice` and `recommendationservice`.
+
+---
+
+## Step 15: Cleanup
+
+**Why:** Deleting resources in the right order stops surprise charges and orphaned load balancers.
+
+**How:**
+
+1. **[Bastion]** Remove workloads while the controllers are still running:
+
+   ```bash
+   kubectl delete imageupdater --all -n argocd
+   kubectl delete application boutique-app -n argocd
+   kubectl delete namespace boutique-app
+   helm uninstall eck-kibana eck-beats eck-elasticsearch -n logging
+   kubectl delete pvc --all -n logging
+   helm uninstall kube-prometheus-stack -n monitoring
+   helm uninstall argo-cd -n argocd
+   kubectl delete httproute --all -A
+   kubectl delete gateway app-alb-gateway -n default
+   ```
+
+2. Confirm in the EC2 console that the load balancer, target groups and extra EBS volumes are gone.
+3. **[Laptop]** `cd terraform && terraform destroy` (read the plan before typing `yes`).
+4. Delete anything created outside Terraform: the Route 53 records, ACM certificate, IAM roles and policies from Steps 4 and 7, access keys or tokens, and finally the state bucket.
+
+---
+
+## Troubleshooting
+
+| Problem | Check |
+|---|---|
+| `kubectl` times out | Are you on the bastion? Is 443 allowed to the cluster security group? |
+| Gateway not `Programmed` | `kubectl describe gateway app-alb-gateway` and controller logs |
+| `ImagePullBackOff` | Is the package public and the tag correct? |
+| No DNS record | `kubectl logs -n external-dns deploy/external-dns` |
+| `503` or unhealthy targets | `kubectl describe httproute <name>` and target health in EC2 |
+| PVC stuck `Pending` | EBS CSI pods and the Pod Identity association |
+| HPA shows `<unknown>` | Metrics Server running and CPU requests set |
+
+## Licence
+
+See [LICENSE](LICENSE). Original application: Google's Online Boutique microservices demo.
+# ParoCyber DevSecOps Pipeline
+
+This repository demonstrates a **beginner-friendly DevSecOps CI/CD pipeline** for a Node.js application with automated testing, code coverage, secret scanning, vulnerability analysis, and code quality checks.
+
+The goal is to help beginners understand CI/CD and DevSecOps concepts while providing a working example.
+
+---
+
+## Project Philosophy
+
+* **Simple first**: Quick setup to run tests, scans, and CI/CD automation
+* **Detailed next**: Learn each folder, command, workflow, and concept step by step
+
+---
+
+## Simple Guide
+
+1. **Clone the repository**
+
+```bash
+git clone <YOUR_REPO_URL>
+cd my-js-app
+```
+
+2. **Install dependencies**
+
+```bash
+npm install
+```
+
+3. **Run tests and generate coverage**
+
+```bash
+npm test
+```
+
+4. **Check GitHub Actions workflows**
+
+* `.github/workflows/simple.yaml` – Quick/simple pipeline for beginners
+* `.github/workflows/detailed.yaml` – Step-by-step pipeline for learning DevSecOps
+
+---
+
+## Project Structure
+
+```text
+my-js-app/
+├── src/
+│   ├── server.js         # Exports Express app for testing
+│   └── index.js          # Starts the server
+├── __tests__/
+│   └── example.test.js   # API tests using Supertest
+├── .github/
+│   └── workflows/
+│       ├── simple.yaml   # Quick CI/CD workflow
+│       └── detailed.yaml # Step-by-step workflow
+├── .gitignore            # Files/folders Git should ignore
+├── package.json          # Project metadata, dependencies, scripts
+├── package-lock.json     # Locks dependency versions
+├── sonar-project.properties # SonarQube/SonarCloud configuration
+└── node_modules/         # Installed packages (auto-generated)
+```
+
+---
+
+## Folder/File Purpose
+
+| Folder/File                | Purpose                                       |
+| -------------------------- | --------------------------------------------- |
+| `src/`                     | Application code                              |
+| `__tests__/`               | Unit and API tests (Jest + Supertest)         |
+| `.github/workflows/`       | CI/CD automation workflows                    |
+| `.gitignore`               | Files to exclude from Git commits             |
+| `package.json`             | Project metadata, dependencies, and scripts   |
+| `package-lock.json`        | Locks dependency versions for reproducibility |
+| `sonar-project.properties` | SonarQube/SonarCloud analysis configuration   |
+| `node_modules/`            | Local installed packages (auto-generated)     |
+
+---
+
+## package.json Explained
+
+```json
+{
+  "name": "my-js-app",
+  "version": "1.0.0",
+  "description": "A JavaScript project with CI/CD pipeline, Jest, SonarCloud",
+  "license": "ISC",
+  "type": "commonjs",
+  "main": "src/index.js",
+  "scripts": {
+    "test": "jest --coverage"
+  },
+  "dependencies": {
+    "express": "^5.2.1"
+  },
+  "devDependencies": {
+    "jest": "^30.3.0",
+    "supertest": "^6.3.3"
+  }
 }
 ```
 
-### Step 4 — Per-environment `.tfvars`
+**Explanation:**
 
-**`environments/dev.tfvars`**
-```hcl
-bucket_name        = "sammy-lab"
-environment        = "dev"
-versioning_enabled = false
-aws_region         = "eu-west-1"
-```
-
-**`environments/staging.tfvars`**
-```hcl
-bucket_name        = "sammy-lab"
-environment        = "staging"
-versioning_enabled = true
-aws_region         = "eu-west-1"
-```
-
-**`environments/prod.tfvars`**
-```hcl
-bucket_name        = "sammy-lab"
-environment        = "prod"
-versioning_enabled = true
-aws_region         = "eu-west-1"
-```
-
-### Step 5 — Workspaces, one per environment
-
-```bash
-terraform init
-
-terraform workspace new dev
-terraform workspace new staging
-terraform workspace new prod
-
-terraform workspace list
-```
-
-Each workspace gets its own state file, so dev, staging, and prod never collide even though they share the same code.
-
-### Step 6 — Plan and apply per environment
-
-```bash
-# Dev
-terraform workspace select dev
-terraform plan -var-file="environments/dev.tfvars"
-terraform apply -var-file="environments/dev.tfvars"
-
-# Staging
-terraform workspace select staging
-terraform plan -var-file="environments/staging.tfvars"
-terraform apply -var-file="environments/staging.tfvars"
-
-# Prod
-terraform workspace select prod
-terraform plan -var-file="environments/prod.tfvars"
-terraform apply -var-file="environments/prod.tfvars"
-```
-
-Notice the bucket name resolves differently per environment (`sammy-lab-dev`, `sammy-lab-staging`, `sammy-lab-prod`) because of how the module interpolates `bucket_name` and `environment`.
-
-### Step 7 — Verify workspace isolation
-
-```bash
-terraform workspace show
-terraform state list
-aws s3 ls | grep sammy-lab
-```
-
-You should see three separate buckets, and switching workspaces shows only the resources belonging to that workspace's state.
-
-### Step 8 — Optional stretch goals
-
-- Use `${terraform.workspace}` directly inside `main.tf` instead of passing `environment` as a variable, and compare the two approaches
-- Add a `count` or `for_each` in the module to create multiple buckets per environment
-- Move state to an S3 backend with workspace-key prefixing (`key = "envs/${terraform.workspace}/terraform.tfstate"`) to simulate remote state in a team setting
-- Add a `terraform.tfvars` at root for shared defaults and show variable precedence when combined with `-var-file`
-
-### Step 9 — Cleanup
-
-```bash
-terraform workspace select dev
-terraform destroy -var-file="environments/dev.tfvars"
-
-terraform workspace select staging
-terraform destroy -var-file="environments/staging.tfvars"
-
-terraform workspace select prod
-terraform destroy -var-file="environments/prod.tfvars"
-
-terraform workspace select default
-terraform workspace delete dev
-terraform workspace delete staging
-terraform workspace delete prod
-```
-
-### Key concepts this lab reinforces
-- **Modules** — encapsulating a resource with its own variables/outputs, calling it from root
-- **`.tfvars`** — environment-specific values loaded via `-var-file`
-- **Workspaces** — isolated state per environment using the same codebase
-- **Interpolation** — combining variables (or `terraform.workspace`) to produce environment-aware resource names
-
-Want this as a downloadable file, or should I extend it toward your devopsdock EKS setup (e.g. parameterizing EKS node groups per environment instead of S3)?
-
-
-# Hands-On DevSecOps Lab: Docker Build Caching & GitHub Container Registry (GHCR)
-
-| | |
-|---|---|
-| **Difficulty** | Intermediate |
-| **Topic** | Docker Layer Caching + GitHub Container Registry (GHCR) |
-| **Estimated Time** | 20–25 minutes |
-| **Builds On** | *Step Outputs vs Job Outputs* lab |
+* `dependencies` – Packages required to run the application
+* `devDependencies` – Packages for development and testing
+* `scripts` – Commands that can be run with `npm run <script>`
+* `main` – Entry point of the app
+* `type` – Module system (CommonJS)
 
 ---
 
-## 1. Objective
+## Application Code
 
-By the end of this lab, you should be able to:
+### `src/server.js` – Testable App
 
-1. Understand what a **Docker layer** is, and why rebuilding an image from scratch every time is wasteful.
-2. Use `docker/build-push-action` with the **GitHub Actions cache backend** (`type=gha`) to cache Docker build layers between workflow runs.
-3. Tell the difference between **`cache-from`** and **`cache-to`**, and why you need both.
-4. Authenticate to GitHub Container Registry (GHCR) using the built-in `GITHUB_TOKEN`.
-5. Build and push a Docker image, tagged using an output from a previous job.
-6. Understand the difference between:
-   - **Docker layer caching** — speeding up the *build itself* by reusing unchanged layers
-   - **A registry** — a permanent, versioned storage location for the *finished image*
-7. Chain job outputs across three jobs to keep one consistent image tag from build to publish.
+```js
+const express = require('express');
+const app = express();
 
----
+app.get('/', (req, res) => {
+  res.send('Hello World');
+});
 
-## 2. Scenario
-
-You are still working as a DevSecOps Engineer, extending the pipeline from the previous lab.
-
-Right now your pipeline looks like this:
-
-```
-BUILD
-  ↓
-SECURITY
+module.exports = app;
 ```
 
-Your team has two new problems:
+### `src/index.js` – Start Server
 
-1. **The Docker build is slow.** Every run rebuilds every single layer of the image from scratch — even the layers that didn't change (like installing OS packages or dependencies). Your team lead wants Docker's own **layer cache** reused between runs.
-2. **The built image goes nowhere.** Right now the pipeline only *simulates* a build and a scan — no image is actually built or stored. Your team wants the image **built and pushed to GitHub Container Registry (GHCR)** once it passes the security scan.
+```js
+const app = require('./server');
+const PORT = 3000;
 
-Your pipeline must become:
-
-```
-BUILD (Docker image, with layer caching)
-  ↓
-SECURITY
-  ↓
-PUBLISH (push to GHCR)
+app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
 ```
 
 ---
 
-## 3. What You Need to Build
+## Tests – `__tests__/example.test.js`
 
-```
-┌───────────────────────────────┐
-│           BUILD JOB            │
-│                                 │
-│ Step 1: Build image              │
-│  (restore cached layers,         │
-│   save new/changed layers)       │
-│          ↓                      │
-│ Step 2: Generate Image Tag      │
-└────────────┬────────────────────┘
-             │ image_tag (job output)
-             ▼
-┌───────────────────────────────┐
-│         SECURITY JOB           │
-│                                 │
-│ Receive image_tag               │
-│          ↓                      │
-│ Scan image                      │
-│          ↓                      │
-│ Output: scan_result = PASS      │
-└────────────┬────────────────────┘
-             │ image_tag + scan_result
-             ▼
-┌───────────────────────────────┐
-│         PUBLISH JOB            │
-│                                 │
-│ Login to GHCR                   │
-│          ↓                      │
-│ Build & tag image (cache hit)   │
-│          ↓                      │
-│ Push image to GHCR               │
-└───────────────────────────────┘
+```js
+const request = require('supertest');
+const app = require('../src/server');
+
+test('GET /', async () => {
+  const res = await request(app).get('/');
+  expect(res.statusCode).toBe(200);
+  expect(res.text).toBe('Hello World');
+});
 ```
 
 ---
 
-## 4. Requirements
+## .gitignore
 
-Create (or extend) this file:
-
+```text
+node_modules/
+dist/
+build/
+.env
+coverage/
+.DS_Store
 ```
-.github/workflows/docker-cache-ghcr-lab.yml
-```
-
-Your workflow must contain **three** jobs:
-
-- **Job 1:** `build` — builds the Docker image using layer caching, produces `image_tag`
-- **Job 2:** `security` — depends on `build`, simulates a scan, produces `scan_result`
-- **Job 3:** `publish` — depends on `build` and `security`, rebuilds (cache-hit, so it's fast) and pushes the image to GHCR, but **only if `scan_result == PASS`**
-
-For the task-by-task walkthrough, see [`STEP-BY-STEP-GUIDE.md`](./STEP-BY-STEP-GUIDE.md).
 
 ---
 
-## 5. Two New Concepts, In Plain Terms
+## CI/CD Workflows
 
-### Docker Layer Caching
+### Simple Workflow – `simple.yaml`
 
-Every instruction in a `Dockerfile` (`FROM`, `RUN`, `COPY`, etc.) creates a **layer**. Docker normally caches layers *locally on one machine* — but GitHub Actions gives you a fresh, empty machine on every run, so that local cache never survives between runs unless you explicitly store and restore it.
-
-`docker/build-push-action` can do this for you with two options:
-
-- **`cache-from`** — where to look for existing layers before building (the source to restore from)
-- **`cache-to`** — where to save this run's layers afterward (the destination to write to)
-
-Using `type=gha` tells both options to use **GitHub Actions' own cache storage** — no extra registry or secret needed.
+Steps: checkout → install → test → secret scan → Sonar analysis
 
 ```yaml
-cache-from: type=gha
-cache-to: type=gha,mode=max
-```
-
-`mode=max` caches **every** layer, including intermediate build stages — not just the final image layers. This matters most in multi-stage Dockerfiles.
-
-### GitHub Container Registry (GHCR)
-
-A **registry** is the opposite of a cache: it is a **permanent, versioned, pullable** storage location for the finished container image. Once you push `ghcr.io/<owner>/<repo>:app-v1.0`, that exact image can be pulled by anyone with access, today or a year from now.
-
-| | Docker Layer Cache | Registry (GHCR) |
-|---|---|---|
-| Purpose | Speed up the **build step** | Store and distribute the **finished image** |
-| Lifetime | Temporary, can be evicted | Permanent until deleted |
-| What's stored | Intermediate build layers | The final, tagged image |
-| Who uses it | The workflow itself, next time it builds | Humans, deployments, other pipelines |
-| Example | `cache-from: type=gha` | `ghcr.io/org/app:v1.0` |
-
----
-
-## 6. Expected Result
-
-When the workflow runs successfully, you should see something like:
-
-```
-Restoring cached layers from GitHub Actions cache...
-[+] Building 4.2s (12/12) FINISHED
- => CACHED [2/5] RUN apt-get update && apt-get install -y curl
- => CACHED [3/5] COPY package*.json ./
- => [4/5] RUN npm ci
-The image is app:v1.0
-Scanning image: app:v1.0
-Scan result: PASS
-Logging in to ghcr.io...
-Building app:v1.0 (cache hit — fast rebuild)...
-Pushing ghcr.io/<owner>/<repo>:app-v1.0...
-Image pushed successfully
-```
-
-The lines starting with `CACHED` are the whole point of this lab — they show layers that were **restored, not rebuilt**. The image tag created in `build` should be the exact same tag used all the way through to the GHCR push, reinforcing the job-output chaining from the previous lab.
-
----
-
-## 7. DevSecOps Extension
-
-Once the basic lab works, modify it further:
-
-1. Change one line in your `Dockerfile` (e.g. add a new `RUN` command near the end) and re-run the workflow. Compare which layers say `CACHED` vs which get rebuilt — this teaches you **layer ordering**: put things that change often (your app code) *after* things that rarely change (OS packages, dependencies).
-2. Add a **second tag** when pushing to GHCR: also push `:latest` alongside `:app-v1.0`, but only on the `main` branch.
-3. Make the `publish` job conditional using `if:` so it only runs when `needs.security.outputs.scan_result == 'PASS'` — this is your first real **security gate**.
-
-This is the natural next step after the previous lab: you now have a full pipeline where **layer caching makes builds fast**, and **GHCR makes the result durable**.
-# Hands-On DevSecOps Lab: GitHub Actions — Step Outputs vs Job Outputs
-
-| | |
-|---|---|
-| **Difficulty** | Beginner to Intermediate |
-| **Topic** | GitHub Actions Outputs |
-| **Estimated Time** | 30–45 minutes |
-
----
-
-## 1. Objective
-
-By the end of this lab, you should be able to:
-
-1. Create a step output using `$GITHUB_OUTPUT`.
-2. Access a step output from another step in the same job.
-3. Convert a step output into a job output.
-4. Pass a job output from one job to another job.
-5. Understand the difference between:
-   - `steps.<step_id>.outputs.<output_name>`
-   - `needs.<job_id>.outputs.<output_name>`
-6. Use job outputs to control what happens in a DevSecOps pipeline.
-
----
-
-## 2. Scenario
-
-You are working as a DevSecOps Engineer.
-
-Your team has a CI/CD pipeline with two jobs:
-
-```
-BUILD
-  ↓
-SECURITY
-```
-
-The `BUILD` job creates a Docker image tag.
-
-The `SECURITY` job needs to know which image was created so that it can scan that image.
-
-For this lab, we will simulate the Docker build and security scan using `echo` commands. The goal is to understand how data moves between steps and jobs.
-
----
-
-## 3. What You Need to Build
-
-Your workflow should look like this:
-
-```
-┌──────────────────────────┐
-│       BUILD JOB          │
-│                           │
-│ Step 1                    │
-│ Generate image tag        │
-│          ↓                │
-│ Step 2                    │
-│ Display image tag         │
-└────────────┬──────────────┘
-             │
-             │ Job Output
-             │ image_tag
-             ▼
-┌──────────────────────────┐
-│      SECURITY JOB         │
-│                           │
-│ Receive image_tag         │
-│          ↓                │
-│ Scan image                │
-└──────────────────────────┘
-```
-
----
-
-## 4. Requirements
-
-Create this file:
-
-```
-.github/workflows/outputs-lab.yml
-```
-
-Your workflow must contain:
-
-- **Job 1:** `build`
-- **Job 2:** `security`
-
-The `security` job must depend on the `build` job.
-
----
-
-## 5. Task 1: Create the Build Job
-
-Create a job called:
-
-```
-build:
-```
-
-It should run on:
-
-```
-ubuntu-latest
-```
-
----
-
-## 6. Task 2: Generate a Step Output
-
-Inside the `build` job, create a step called:
-
-```
-Generate Image Tag
-```
-
-Give the step this ID:
-
-```
-generate
-```
-
-The step must create an output called:
-
-```
-image_tag
-```
-
-The value should be:
-
-```
-app:v1.0
-```
-
-Use `$GITHUB_OUTPUT`.
-
-**Hint:** You need something similar to:
-
-```bash
-echo "name=value" >> "$GITHUB_OUTPUT"
-```
-
-Your output should therefore contain:
-
-```
-image_tag=app:v1.0
-```
-
----
-
-## 7. Task 3: Use the Step Output
-
-Create a second step called:
-
-```
-Display Image Tag
-```
-
-This step must display:
-
-```
-The image is app:v1.0
-```
-
-You must retrieve the value using the step output syntax:
-
-```
-steps.<step_id>.outputs.<output_name>
-```
-
-Remember:
-- step ID = `generate`
-- output name = `image_tag`
-
-So you need to construct the correct expression yourself.
-
----
-
-## 8. Task 4: Create a Job Output
-
-Now comes the important part.
-
-The `security` job is a different job. Therefore, it cannot directly use:
-
-```
-steps.generate.outputs.image_tag
-```
-
-from the `build` job.
-
-You must expose the step output as a job output.
-
-Create a job output called:
-
-```
-image_tag
-```
-
-The job output should receive its value from:
-
-```
-steps.generate.outputs.image_tag
-```
-
-Your structure should look conceptually like:
-
-```yaml
-build:
-  outputs:
-    image_tag: ...
-```
-
-Complete the expression yourself.
-
----
-
-## 9. Task 5: Create the Security Job
-
-Create a second job called:
-
-```
-security
-```
-
-It must depend on the `build` job. Use:
-
-```
-needs:
-```
-
-The relationship should be:
-
-```
-build
-  ↓
-security
-```
-
----
-
-## 10. Task 6: Retrieve the Job Output
-
-Inside the `security` job, create a step called:
-
-```
-Security Scan
-```
-
-Print:
-
-```
-Scanning image: app:v1.0
-```
-
-This time you cannot use:
-
-```
-steps.generate.outputs.image_tag
-```
-
-because `generate` belongs to another job.
-
-Instead, use:
-
-```
-needs.<job_id>.outputs.<output_name>
-```
-
-You know:
-- job ID = `build`
-- output name = `image_tag`
-
-Construct the correct expression.
-
----
-
-## 11. Expected Result
-
-When you run the workflow, you should see output similar to:
-
-```
-The image is app:v1.0
-Scanning image: app:v1.0
-```
-
-The important thing is that the value `app:v1.0` was created in one step and eventually consumed by a step in another job.
-
----
-
-## 12. Your Challenge
-
-Before looking at the solution, try to complete the workflow yourself. You should be able to answer these questions:
-
-**Question 1**
-What is the step output?
-
-______________________________________
-
-**Question 2**
-What syntax is used to access a step output?
-
-______________________________________
-
-**Question 3**
-What is the job output?
-
-______________________________________
-
-**Question 4**
-What syntax is used to access a job output from another job?
-
-______________________________________
-
-**Question 5**
-Why can't the security job directly use `steps.generate.outputs.image_tag`?
-
-______________________________________
-
----
-
-## 13. Solution
-
-After attempting the lab, compare your answer with this solution.
-
-```yaml
-name: Step and Job Outputs Lab
 on:
   workflow_dispatch:
 
 jobs:
-  # =================================
-  # JOB 1: BUILD
-  # =================================
-  build:
-    runs-on: ubuntu-latest
-    # Expose the step output as a job output
-    outputs:
-      image_tag: ${{ steps.generate.outputs.image_tag }}
-    steps:
-      # -----------------------------
-      # STEP 1
-      # -----------------------------
-      - name: Generate Image Tag
-        id: generate
-        run: |
-          echo "image_tag=app:v1.0" >> "$GITHUB_OUTPUT"
-
-      # -----------------------------
-      # STEP 2
-      # -----------------------------
-      - name: Display Image Tag
-        run: |
-          echo "The image is ${{ steps.generate.outputs.image_tag }}"
-
-  # =================================
-  # JOB 2: SECURITY
-  # =================================
-  security:
-    needs: build
+  pipeline:
     runs-on: ubuntu-latest
     steps:
-      # -----------------------------
-      # STEP 1
-      # -----------------------------
-      - name: Security Scan
-        run: |
-          echo "Scanning image: ${{ needs.build.outputs.image_tag }}"
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 18
+
+      - run: npm install
+
+      - run: npm test -- --coverage
+
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: SonarSource/sonarcloud-github-action@v2
+        with:
+          args: >
+            -Dsonar.projectKey=samuel-nartey_my-js-app
+            -Dsonar.organization=samuel-nartey
+            -Dsonar.javascript.lcov.reportPaths=coverage/lcov.info
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
 ```
 
 ---
 
-## 14. Understand the Data Flow
+## SonarCloud vs Self-Hosted SonarQube
 
-This is the most important part of the lab.
+| Feature      | SonarCloud    | Self-Hosted SonarQube       |
+| ------------ | ------------- | --------------------------- |
+| Server Setup | Cloud-hosted  | You manage server           |
+| URL          | Not required  | Required (`sonar.host.url`) |
+| Token        | Required      | Required                    |
+| Plugins      | Pre-installed | Can install custom plugins  |
 
-Step 1 creates the value with `id: generate` and:
+**Example `sonar-project.properties`**
 
-```bash
-echo "image_tag=app:v1.0" >> "$GITHUB_OUTPUT"
-```
+```properties
+# Unique project key
+sonar.projectKey=my-js-app
 
-This creates `steps.generate.outputs.image_tag`.
+# Source folder
+sonar.sources=src
 
-So:
+# Test folder
+sonar.tests=__tests__
 
-```
-Generate Image Tag
-       │
-       ▼
-steps.generate.outputs.image_tag
-```
+# Jest coverage report
+sonar.javascript.lcov.reportPaths=coverage/lcov.info
 
----
+# Source encoding
+sonar.sourceEncoding=UTF-8
 
-## 15. The Build Job Exposes the Output
-
-This section:
-
-```yaml
-outputs:
-  image_tag: ${{ steps.generate.outputs.image_tag }}
-```
-
-takes the step output and exposes it as a job output.
-
-Think of it as:
-
-```
-STEP OUTPUT
-     │
-     ▼
-JOB OUTPUT
-```
-
-The job output is now:
-
-```
-build.outputs.image_tag
+# SonarQube server URL (self-hosted only)
+sonar.host.url=http://100.26.197.202:9000
 ```
 
 ---
 
-## 16. The Security Job Receives It
+## Optional Improvements
 
-The `security` job has:
-
-```yaml
-needs: build
-```
-
-Therefore, it can access outputs from the `build` job. It uses:
-
-```
-needs.build.outputs.image_tag
-```
-
-So the complete flow is:
-
-```
-BUILD JOB
-Generate Image Tag
-       │
-       ▼
-steps.generate.outputs.image_tag
-       │
-       ▼
-jobs.build.outputs.image_tag
-       │
-       ▼
-SECURITY JOB
-needs.build.outputs.image_tag
-       │
-       ▼
-Security Scan
-```
+* Add ESLint for code linting
+* Configure SonarCloud quality gates
+* Dockerize the app and add container scanning
+* Extend security scans with Trivy or additional scanners
 
 ---
 
-## 17. The Main Difference
+## Conclusion
 
-### Step Output
+This repository provides a **complete JavaScript DevSecOps pipeline** with:
 
-A step output is mainly used for communication **within the same job**.
+* Unit and API testing (Jest + Supertest)
+* Coverage reporting
+* GitHub Actions CI/CD workflow
+* Secret scanning with Gitleaks
+* Code quality analysis (SonarCloud or self-hosted SonarQube)
 
-```
-Step A
-  ↓
-Step B
-  ↓
-Step C
-```
-
-**Reference:**
-```
-steps.<step_id>.outputs.<output_name>
-```
-
-**Example:**
-```
-steps.generate.outputs.image_tag
-```
-
-### Job Output
-
-A job output allows information to move **from one job to another**.
-
-```
-Job A
-  ↓
-Job B
-```
-
-**Reference:**
-```
-needs.<job_id>.outputs.<output_name>
-```
-
-**Example:**
-```
-needs.build.outputs.image_tag
-```
+It is beginner-friendly, detailed, and provides a foundation to explore advanced DevSecOps concepts.
 
 ---
-
-## 18. The Rule to Remember
-
-| Scope | Syntax | Example |
-|---|---|---|
-| Same job | `steps` | `steps.generate.outputs.image_tag` |
-| Different job | `needs` | `needs.build.outputs.image_tag` |
-
-A simple memory trick:
-
-```
-STEP → STEP  = steps
-JOB  → JOB   = needs
-```
-
----
-
-## 19. DevSecOps Extension
-
-Once the basic lab works, modify it.
-
-Add a security result to the `security` job:
-
-```
-scan_result=PASS
-```
-
-Make it a step output. Then expose it as a job output.
-
-Finally, create a third job:
-
-```
-deploy
-```
-
-Your pipeline should become:
-
-```
-BUILD
-  │
-  │ image_tag
-  ▼
-SECURITY
-  │
-  │ scan_result
-  ▼
-DEPLOY
-```
-
-The deployment should only happen when:
-
-```
-scan_result == PASS
-```
-
-This will be your next level because you will practice: **step outputs → job outputs → security gates → deployment conditions.**
-
-# Step-by-Step Guide: Step Outputs vs Job Outputs
-
-This guide walks through each task in order. See [`README.md`](./README.md) for the overview, objective, and full scenario.
-
----
-
-## Task 1: Create the Build Job
-
-Create a job called:
-
-```
-build:
-```
-
-It should run on:
-
-```
-ubuntu-latest
-```
-
----
-
-## Task 2: Generate a Step Output
-
-Inside the `build` job, create a step called:
-
-```
-Generate Image Tag
-```
-
-Give the step this ID:
-
-```
-generate
-```
-
-The step must create an output called:
-
-```
-image_tag
-```
-
-The value should be:
-
-```
-app:v1.0
-```
-
-Use `$GITHUB_OUTPUT`.
-
-**Hint:** You need something similar to:
-
-```bash
-echo "name=value" >> "$GITHUB_OUTPUT"
-```
-
-Your output should therefore contain:
-
-```
-image_tag=app:v1.0
-```
-
----
-
-## Task 3: Use the Step Output
-
-Create a second step called:
-
-```
-Display Image Tag
-```
-
-This step must display:
-
-```
-The image is app:v1.0
-```
-
-You must retrieve the value using the step output syntax:
-
-```
-steps.<step_id>.outputs.<output_name>
-```
-
-Remember:
-- step ID = `generate`
-- output name = `image_tag`
-
-So you need to construct the correct expression yourself.
-
----
-
-## Task 4: Create a Job Output
-
-Now comes the important part.
-
-The `security` job is a different job. Therefore, it cannot directly use:
-
-```
-steps.generate.outputs.image_tag
-```
-
-from the `build` job.
-
-You must expose the step output as a job output.
-
-Create a job output called:
-
-```
-image_tag
-```
-
-The job output should receive its value from:
-
-```
-steps.generate.outputs.image_tag
-```
-
-Your structure should look conceptually like:
-
-```yaml
-build:
-  outputs:
-    image_tag: ...
-```
-
-Complete the expression yourself.
-
----
-
-## Task 5: Create the Security Job
-
-Create a second job called:
-
-```
-security
-```
-
-It must depend on the `build` job. Use:
-
-```
-needs:
-```
-
-The relationship should be:
-
-```
-build
-  ↓
-security
-```
-
----
-
-## Task 6: Retrieve the Job Output
-
-Inside the `security` job, create a step called:
-
-```
-Security Scan
-```
-
-Print:
-
-```
-Scanning image: app:v1.0
-```
-
-This time you cannot use:
-
-```
-steps.generate.outputs.image_tag
-```
-
-because `generate` belongs to another job.
-
-Instead, use:
-
-```
-needs.<job_id>.outputs.<output_name>
-```
-
-You know:
-- job ID = `build`
-- output name = `image_tag`
-
-Construct the correct expression.
-
----
-
-## Your Challenge
-
-Before looking at the solution, try to complete the workflow yourself. Answer these questions — hints are included, but try answering first before reading them.
-
-**Question 1: What is the step output?**
-
-______________________________________
-
-*Hint: Look back at Task 2. You created something with `id: generate` that wrote a value using `$GITHUB_OUTPUT`. The step output is that named value itself — what did the `generate` step produce, and what did you name it?*
-
-**Question 2: What syntax is used to access a step output?**
-
-______________________________________
-
-*Hint: You already wrote this in Task 3, when `Display Image Tag` needed to print the value. It follows the pattern `steps.<something>.outputs.<something>` — fill in the step ID and output name from Task 2.*
-
-**Question 3: What is the job output?**
-
-______________________________________
-
-*Hint: This is what you defined under the `build:` job's `outputs:` block in Task 4. What did you name it, and which step output does it point to?*
-
-**Question 4: What syntax is used to access a job output from another job?**
-
-______________________________________
-
-*Hint: Compare this to Question 2, but for cross-job access. It starts with `needs` instead of `steps`, because `security` declared `needs: build`. Fill in the job ID and output name.*
-
-**Question 5: Why can't the security job directly use `steps.generate.outputs.image_tag`?**
-
-______________________________________
-
-*Hint: Think about scope. `steps.*` only exists within the job where those steps ran. The `security` job is a completely separate runner — it never saw the `build` job's steps at all. That's exactly why Task 4 (exposing a job output) is necessary in the first place — it's the bridge between jobs.*
-
-> **Self-check:** if you can explain *why* `steps` breaks across jobs but `needs` doesn't, you've understood the core lesson, not just memorized the syntax.
-
----
-
-## Solution
-
-After attempting the lab, compare your answer with this solution.
-
-```yaml
-name: Step and Job Outputs Lab
-on:
-  workflow_dispatch:
-
-jobs:
-  # =================================
-  # JOB 1: BUILD
-  # =================================
-  build:
-    runs-on: ubuntu-latest
-    # Expose the step output as a job output
-    outputs:
-      image_tag: ${{ steps.generate.outputs.image_tag }}
-    steps:
-      # -----------------------------
-      # STEP 1
-      # -----------------------------
-      - name: Generate Image Tag
-        id: generate
-        run: |
-          echo "image_tag=app:v1.0" >> "$GITHUB_OUTPUT"
-
-      # -----------------------------
-      # STEP 2
-      # -----------------------------
-      - name: Display Image Tag
-        run: |
-          echo "The image is ${{ steps.generate.outputs.image_tag }}"
-
-  # =================================
-  # JOB 2: SECURITY
-  # =================================
-  security:
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      # -----------------------------
-      # STEP 1
-      # -----------------------------
-      - name: Security Scan
-        run: |
-          echo "Scanning image: ${{ needs.build.outputs.image_tag }}"
-```
-
----
-
-## Understanding the Data Flow
-
-This is the most important part of the lab.
-
-Step 1 creates the value with `id: generate` and:
-
-```bash
-echo "image_tag=app:v1.0" >> "$GITHUB_OUTPUT"
-```
-
-This creates `steps.generate.outputs.image_tag`.
-
-So:
-
-```
-Generate Image Tag
-       │
-       ▼
-steps.generate.outputs.image_tag
-```
-
-### The Build Job Exposes the Output
-
-This section:
-
-```yaml
-outputs:
-  image_tag: ${{ steps.generate.outputs.image_tag }}
-```
-
-takes the step output and exposes it as a job output.
-
-Think of it as:
-
-```
-STEP OUTPUT
-     │
-     ▼
-JOB OUTPUT
-```
-
-The job output is now `build.outputs.image_tag`.
-
-### The Security Job Receives It
-
-The `security` job has `needs: build`. Therefore, it can access outputs from the `build` job using `needs.build.outputs.image_tag`.
-
-So the complete flow is:
-
-```
-BUILD JOB
-Generate Image Tag
-       │
-       ▼
-steps.generate.outputs.image_tag
-       │
-       ▼
-jobs.build.outputs.image_tag
-       │
-       ▼
-SECURITY JOB
-needs.build.outputs.image_tag
-       │
-       ▼
-Security Scan
-```
-
----
-
-## The Main Difference
-
-### Step Output
-
-A step output is mainly used for communication **within the same job**.
-
-```
-Step A
-  ↓
-Step B
-  ↓
-Step C
-```
-
-**Reference:** `steps.<step_id>.outputs.<output_name>`
-**Example:** `steps.generate.outputs.image_tag`
-
-### Job Output
-
-A job output allows information to move **from one job to another**.
-
-```
-Job A
-  ↓
-Job B
-```
-
-**Reference:** `needs.<job_id>.outputs.<output_name>`
-**Example:** `needs.build.outputs.image_tag`
-
----
-
-Next: try the DevSecOps Extension in the [README](./README.md#7-devsecops-extension) to practice step outputs → job outputs → security gates → deployment conditions.
