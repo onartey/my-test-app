@@ -1,0 +1,29 @@
+apiVersion: argocd-image-updater.argoproj.io/v1alpha1   # type of config (Argo CD Image Updater)
+kind: ImageUpdater                                      # the tool that watches for new images
+metadata:
+  name: boutique-image-updater                          # name of this updater
+  namespace: argocd                                     # namespace where this object is stored
+spec:
+  namespace: argocd                                     # namespace where the Argo CD apps live (required)
+  commonUpdateSettings:                                 # rules that apply to every image below
+    updateStrategy: newest-build                        # pick the most recently built image
+    allowTags: "regexp:^sha-[a-f0-9]{40}$"              # only accept tags like sha-<40 characters>
+  applicationRefs:                                      # which Argo CD apps this updater looks after
+    - namePattern: "boutique-app"                       # the Argo CD app named boutique-app
+      writeBackConfig:                                  # how to save the new image tag
+        method: "git:secret:argocd/git-creds"           # commit to Git using the login in secret git-creds
+        gitConfig:
+          branch: main                                  # commit to the main branch
+          writeBackTarget: kustomization                # write the new tag into kustomization.yaml
+      images:                                           # images to watch (one per microservice)
+        - { alias: adservice, imageName: ghcr.io/onartey/microservices-demo/adservice }                           # alias = nickname, imageName = full GHCR path
+        - { alias: cartservice, imageName: ghcr.io/onartey/microservices-demo/cartservice }
+        - { alias: checkoutservice, imageName: ghcr.io/onartey/microservices-demo/checkoutservice }
+        - { alias: currencyservice, imageName: ghcr.io/onartey/microservices-demo/currencyservice }
+        - { alias: emailservice, imageName: ghcr.io/onartey/microservices-demo/emailservice }
+        - { alias: frontend, imageName: ghcr.io/onartey/microservices-demo/frontend }
+        - { alias: loadgenerator, imageName: ghcr.io/onartey/microservices-demo/loadgenerator }
+        - { alias: paymentservice, imageName: ghcr.io/onartey/microservices-demo/paymentservice }
+        - { alias: productcatalogservice, imageName: ghcr.io/onartey/microservices-demo/productcatalogservice }
+        - { alias: recommendationservice, imageName: ghcr.io/onartey/microservices-demo/recommendationservice }
+        - { alias: shippingservice, imageName: ghcr.io/onartey/microservices-demo/shippingservice }
