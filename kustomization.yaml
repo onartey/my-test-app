@@ -1,10 +1,3 @@
-# apiVersion: kustomize.config.k8s.io/v1beta1
-# kind: Kustomization
-
-# resources:
-#   - microservices-extra-kube-manifests/HTTProute.yaml
-#   - microservices-extra-kube-manifests/target-grp.yaml
-
 # helmCharts:
 #   - name: onlineboutique
 #     repo: oci://ghcr.io/laxmikantagiri
@@ -13,19 +6,39 @@
 #     namespace: boutique-app
 #     valuesFile: helm-chart/values.yaml
 apiVersion: kustomize.config.k8s.io/v1beta1
-kind: Kustomization              # tells Kustomize this file is a build recipe
-
+kind: Kustomization # tells Kustomize this file is a build recipe
 # Plain YAML files to include in the deployment
 resources:
-  - microservices-extra-kube-manifests/routing.yaml   # your Gateway routing (HTTPRoute + TargetGroupConfiguration)
-
+  - microservices-extra-kube-manifests/routing.yaml # your Gateway routing (HTTPRoute + TargetGroupConfiguration)
 # Global settings for Helm charts
 helmGlobals:
-  chartHome: .                   # look for charts in this repository (the root folder)
-
+  chartHome: . # look for charts in this repository (the root folder)
 # Helm charts to render and include
 helmCharts:
-  - name: helm-chart             # folder name of the chart (inside chartHome)
-    releaseName: boutique-app    # name of the Helm release
-    namespace: boutique-app      # namespace the app is installed into
-    valuesFile: helm-chart/values.yaml   # the values file you edited earlier (repository, tag, etc.)
+  - name: helm-chart # folder name of the chart (inside chartHome)
+    releaseName: boutique-app # name of the Helm release
+    namespace: boutique-app # namespace the app is installed into
+    valuesFile: helm-chart/values.yaml # the values file you edited earlier (repository, tag, etc.)
+images:
+  - name: ghcr.io/onartey/microservices-demo/adservice
+    newTag: sha-ec1be7ec97b16698615568775509c30232e9268e
+  - name: ghcr.io/onartey/microservices-demo/cartservice
+    newTag: sha-ec1be7ec97b16698615568775509c30232e9268e
+  - name: ghcr.io/onartey/microservices-demo/checkoutservice
+    newTag: sha-ec1be7ec97b16698615568775509c30232e9268e
+  - name: ghcr.io/onartey/microservices-demo/currencyservice
+    newTag: sha-ec1be7ec97b16698615568775509c30232e9268e
+  - name: ghcr.io/onartey/microservices-demo/emailservice
+    newTag: sha-ec1be7ec97b16698615568775509c30232e9268e
+  - name: ghcr.io/onartey/microservices-demo/frontend
+    newTag: sha-f24b5e5056de7faf6b01f40ae8428b8f5f8af3ca
+  - name: ghcr.io/onartey/microservices-demo/loadgenerator
+    newTag: sha-ec1be7ec97b16698615568775509c30232e9268e
+  - name: ghcr.io/onartey/microservices-demo/paymentservice
+    newTag: sha-ec1be7ec97b16698615568775509c30232e9268e
+  - name: ghcr.io/onartey/microservices-demo/productcatalogservice
+    newTag: sha-ec1be7ec97b16698615568775509c30232e9268e
+  - name: ghcr.io/onartey/microservices-demo/recommendationservice
+    newTag: sha-ec1be7ec97b16698615568775509c30232e9268e
+  - name: ghcr.io/onartey/microservices-demo/shippingservice
+    newTag: sha-ec1be7ec97b16698615568775509c30232e9268e
