@@ -1,0 +1,42 @@
+# WHAT THIS FILE DOES (in plain English)
+# It gives two monitoring tools their own web addresses:
+# - Grafana (dashboards and graphs)
+# - Prometheus (collects and stores the measurements)
+# Visitors come in through an AWS load balancer (a "front door"),
+# which also checks that each tool is healthy.
+
+apiVersion: gateway.networking.k8s.io/v1  # which Kubernetes API this uses
+kind: HTTPRoute                           # a rule for directing web traffic
+metadata: { name: grafana-route, namespace: monitoring }  # the rule's name and where it lives
+spec:                                     # the details
+  hostnames: ["grafana.devopsdock.site"]  # web address for Grafana
+  parentRefs: [{ name: app-alb-gateway, namespace: default, sectionName: https }]  # use the existing front door's HTTPS entrance
+  rules:                                  # what to do with visitors
+    - backendRefs: [{ name: kube-prometheus-stack-grafana, port: 80 }]  # send them to Grafana
+---                                       # separates one object from the next
+apiVersion: gateway.k8s.aws/v1            # AWS-specific API
+kind: TargetGroupConfiguration            # load balancer settings for a service
+metadata: { name: grafana-tg-config, namespace: monitoring }  # name and location
+spec:                                     # the details
+  targetReference: { name: kube-prometheus-stack-grafana }  # these settings are for Grafana
+  defaultConfiguration:                   # settings to apply
+    targetType: ip                        # send traffic straight to the pods
+    healthCheckConfig: { healthCheckPath: /api/health }  # page used to check Grafana is alive
+---
+apiVersion: gateway.networking.k8s.io/v1  # same kind of rule, now for Prometheus
+kind: HTTPRoute                           # web traffic rule
+metadata: { name: prometheus-route, namespace: monitoring }  # name and location
+spec:                                     # the details
+  hostnames: ["prometheus.devopsdock.site"]  # web address for Prometheus
+  parentRefs: [{ name: app-alb-gateway, namespace: default, sectionName: https }]  # same front door
+  rules:                                  # what to do with visitors
+    - backendRefs: [{ name: kube-prometheus-stack-prometheus, port: 9090 }]  # send them to Prometheus
+---
+apiVersion: gateway.k8s.aws/v1            # AWS-specific API
+kind: TargetGroupConfiguration            # load balancer settings
+metadata: { name: prometheus-tg-config, namespace: monitoring }  # name and location
+spec:                                     # the details
+  targetReference: { name: kube-prometheus-stack-prometheus }  # these settings are for Prometheus
+  defaultConfiguration:                   # settings to apply
+    targetType: ip                        # send traffic straight to the pods
+    healthCheckConfig: { healthCheckPath: /-/healthy }  # page used to check Prometheus is alive

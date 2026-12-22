@@ -1,0 +1,38 @@
+# WHAT THIS FILE DOES (in plain English)
+# This sets up an alarm system for your Kubernetes cluster (a group of
+# computers running your apps). When something goes wrong, you get a
+# message in Slack, and another one when it's fixed.
+#
+# - Prometheus watches the cluster and notices problems.
+# - Alertmanager takes those problems, groups them and sends them to Slack.
+# - Parts that Amazon (EKS) runs for you are not watched.
+# - The private Slack link is kept in a Kubernetes "Secret",
+#   so it isn't written in this file.
+
+# EKS manages these, so Prometheus cannot scrape them
+kubeControllerManager: { enabled: false }  # don't monitor the controller manager (keeps the cluster in its desired state)
+kubeScheduler: { enabled: false }          # don't monitor the scheduler (picks which machine runs each pod)
+kubeEtcd: { enabled: false }               # don't monitor etcd (the cluster's database)
+
+alertmanager:                              # settings for Alertmanager, which sends notifications
+  alertmanagerSpec:                        # settings for how Alertmanager runs
+    secrets: [alertmanager-slack-webhook]  # make this Secret readable as a file inside Alertmanager
+  config:                                  # Alertmanager's own configuration
+    global:                                # defaults that apply everywhere
+      resolve_timeout: 5m                  # if an alert has no end time, treat it as over after 5 quiet minutes
+    route:                                 # rules for where alerts go
+      group_by: [namespace]                # bundle alerts from the same namespace together
+      group_wait: 30s                      # wait 30 seconds to collect alerts before the first message
+      group_interval: 5m                   # wait 5 minutes before sending changes to a group
+      repeat_interval: 12h                 # remind every 12 hours if it's still happening
+      receiver: slack                      # send alerts to Slack unless a rule below says otherwise
+      routes:                              # exceptions to the default
+        - receiver: "null"                 # send matching alerts nowhere
+          matchers: ['alertname =~ "Watchdog|InfoInhibitor"']  # match these two helper alerts
+    receivers:                             # list of possible destinations
+      - name: "null"                       # a destination that does nothing
+      - name: slack                        # a destination called "slack"
+        slack_configs:                     # how to send to Slack
+          - api_url_file: /etc/alertmanager/secrets/alertmanager-slack-webhook/slack-webhook-url  # read the secret webhook URL from this file
+            channel: "#all-samueldevopsprojects"       # Slack channel to post in
+            send_resolved: true            # also send a message when the problem is fixed
