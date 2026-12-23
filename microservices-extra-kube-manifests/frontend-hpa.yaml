@@ -1,0 +1,20 @@
+# Summary: automatically adds or removes frontend Pods (between 1 and 6)
+# based on how busy their CPUs are.
+
+apiVersion: autoscaling/v2        # API group and version for autoscaling
+kind: HorizontalPodAutoscaler     # Scales the NUMBER of Pods up or down (HPA)
+metadata:                         # Information that identifies the object
+  name: frontend-hpa              # Name of this autoscaler
+  namespace: boutique-app         # Namespace it lives in
+spec:                             # The desired behaviour
+  scaleTargetRef:                 # What to scale
+    apiVersion: apps/v1           # API group and version of the target
+    kind: Deployment              # The target is a Deployment
+    name: frontend                # The Deployment called "frontend"
+  minReplicas: 1                  # Never go below 1 Pod
+  maxReplicas: 6                  # Never go above 6 Pods
+  metrics:                        # What to measure when deciding to scale
+    - type: Resource              # Measure a Pod resource
+      resource:                   # Details of that resource
+        name: cpu                 # Watch CPU usage
+        target: { type: Utilization, averageUtilization: 50 }   # Aim for an average of 50% of the CPU each Pod requested

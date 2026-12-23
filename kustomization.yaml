@@ -10,6 +10,7 @@ kind: Kustomization # tells Kustomize this file is a build recipe
 # Plain YAML files to include in the deployment
 resources:
   - microservices-extra-kube-manifests/routing.yaml # your Gateway routing (HTTPRoute + TargetGroupConfiguration)
+  - microservices-extra-kube-manifests/frontend-hpa.yaml # autoscaler for the frontend
 # Global settings for Helm charts
 helmGlobals:
   chartHome: . # look for charts in this repository (the root folder)
