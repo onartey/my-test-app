@@ -1,11 +1,11 @@
-# Summary: makes Kibana reachable at https://kibana.devopsdock.site through an AWS
+# Summary: makes Kibana reachable at https://kibana.samuelnartey.cloud through an AWS
 # Application Load Balancer (ALB), with traffic to Kibana also sent over HTTPS.
 
 apiVersion: gateway.networking.k8s.io/v1        # Gateway API group and version
 kind: HTTPRoute                                 # A rule for routing web traffic to a Service
 metadata: { name: kibana-route, namespace: logging }   # The route's name and the namespace it lives in
 spec:                                           # The desired behaviour of the route
-  hostnames: ["kibana.devopsdock.site"]         # Only match requests for this domain
+  hostnames: ["kibana.samuelnartey.cloud"]         # Only match requests for this domain
   parentRefs: [{ name: app-alb-gateway, namespace: default, sectionName: https }]   # Attach to the "https" listener of this Gateway
   rules:                                        # What to do with matching requests
     - backendRefs: [{ name: eck-kibana-kb-http, port: 5601 }]   # Send them to the Kibana Service on port 5601

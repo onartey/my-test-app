@@ -85,10 +85,10 @@ To check for newer chart versions: `helm search repo <repo>/<chart> --versions |
    export AWS_REGION=us-east-1
    export CLUSTER=test-terraform-cluster   # must match your Terraform
    export ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-   export DOMAIN=devopsdock.site           # use a domain you own
+   export DOMAIN=samuelnartey.cloud           # use a domain you own
    ```
 
-In the YAML files below, replace `devopsdock.site` and `<GITHUB_USER>` with your own values.
+In the YAML files below, replace `samuelnartey.cloud` and `<GITHUB_USER>` with your own values.
 
 ---
 
@@ -401,7 +401,7 @@ kubectl get nodes
    aws route53 create-hosted-zone --name $DOMAIN --caller-reference $(date +%s)
    ```
 
-2. In the **ACM console** (same Region as the cluster), request a public certificate for `*.devopsdock.site`.
+2. In the **ACM console** (same Region as the cluster), request a public certificate for `*.samuelnartey.cloud`.
 3. Choose **DNS validation**, then **Create records in Route 53**.
 4. Wait for the status **Issued** and copy the certificate ARN.
 
@@ -472,12 +472,12 @@ kubectl get nodes
        - name: http
          protocol: HTTP
          port: 80
-         hostname: "*.devopsdock.site"
+         hostname: "*.samuelnartey.cloud"
          allowedRoutes: { namespaces: { from: All } }
        - name: https
          protocol: HTTPS
          port: 443
-         hostname: "*.devopsdock.site"
+         hostname: "*.samuelnartey.cloud"
          allowedRoutes: { namespaces: { from: All } }
    ---
    # Send all HTTP visitors to HTTPS
@@ -978,7 +978,7 @@ metadata:
   name: app-route
   namespace: boutique-app
 spec:
-  hostnames: ["app.devopsdock.site"]
+  hostnames: ["app.samuelnartey.cloud"]
   parentRefs:
     - name: app-alb-gateway
       namespace: default
@@ -1008,7 +1008,7 @@ spec:
      name: app-route
      namespace: boutique-app
    spec:
-     hostnames: ["app.devopsdock.site"]
+     hostnames: ["app.samuelnartey.cloud"]
      parentRefs:
        - name: app-alb-gateway
          namespace: default
@@ -1095,7 +1095,7 @@ Every line should show ghcr.io/onartey/microservices-demo/... with your sha-ec1b
          - name: app-alb-gateway
            namespace: default
            sectionName: https
-       hostnames: ["argocd.devopsdock.site"]
+       hostnames: ["argocd.samuelnartey.cloud"]
        rules:
          - matches:
              - path: { type: PathPrefix, value: / }
@@ -1221,7 +1221,7 @@ kubectl -n argocd get secret argocd-initial-admin-secret \
 
 ### Step 5: Sign in and clean up
 
-1. Open `https://argocd.devopsdock.site` and log in as `admin`.
+1. Open `https://argocd.samuelnartey.cloud` and log in as `admin`.
 2. Change the password: **User Info → Update Password**.
 3. Delete the initial secret so the old password is not left in the cluster:
 
@@ -1237,7 +1237,7 @@ kubectl -n argocd delete secret argocd-initial-admin-secret
 |---|---|
 | **Synced** | What is in the cluster matches what is in Git |
 | **Healthy** | Pods are running and passing their health checks |
-| `https://app.devopsdock.site` loads | The full chain works: Git → Argo CD → cluster → ALB → app |
+| `https://app.samuelnartey.cloud` loads | The full chain works: Git → Argo CD → cluster → ALB → app |
 
 ---
 
@@ -1265,9 +1265,9 @@ kubectl -n argocd delete secret argocd-initial-admin-secret
      -o jsonpath="{.data.password}" | base64 -d; echo
    ```
 
-6. Sign in at `https://argocd.devopsdock.site`, change the password, then delete that initial secret.
+6. Sign in at `https://argocd.samuelnartey.cloud`, change the password, then delete that initial secret.
 
-**Checkpoint:** the app is **Synced** and **Healthy**, and `https://app.devopsdock.site` loads.
+**Checkpoint:** the app is **Synced** and **Healthy**, and `https://app.samuelnartey.cloud` loads.
 
 ---
 
@@ -1394,7 +1394,7 @@ We install monitoring and logging with Helm, outside Argo CD, so app deployers c
    kind: HTTPRoute
    metadata: { name: grafana-route, namespace: monitoring }
    spec:
-     hostnames: ["grafana.devopsdock.site"]
+     hostnames: ["grafana.samuelnartey.cloud"]
      parentRefs: [{ name: app-alb-gateway, namespace: default, sectionName: https }]
      rules:
        - backendRefs: [{ name: kube-prometheus-stack-grafana, port: 80 }]
@@ -1412,7 +1412,7 @@ We install monitoring and logging with Helm, outside Argo CD, so app deployers c
    kind: HTTPRoute
    metadata: { name: prometheus-route, namespace: monitoring }
    spec:
-     hostnames: ["prometheus.devopsdock.site"]
+     hostnames: ["prometheus.samuelnartey.cloud"]
      parentRefs: [{ name: app-alb-gateway, namespace: default, sectionName: https }]
      rules:
        - backendRefs: [{ name: kube-prometheus-stack-prometheus, port: 9090 }]
@@ -1561,7 +1561,7 @@ We install monitoring and logging with Helm, outside Argo CD, so app deployers c
    kind: HTTPRoute
    metadata: { name: kibana-route, namespace: logging }
    spec:
-     hostnames: ["kibana.devopsdock.site"]
+     hostnames: ["kibana.samuelnartey.cloud"]
      parentRefs: [{ name: app-alb-gateway, namespace: default, sectionName: https }]
      rules:
        - backendRefs: [{ name: eck-kibana-kb-http, port: 5601 }]
