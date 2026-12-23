@@ -83,7 +83,7 @@ To check for newer chart versions: `helm search repo <repo>/<chart> --versions |
 
    ```bash
    export AWS_REGION=us-east-1
-   export CLUSTER=test-terraform-cluster   # must match your Terraform
+   export CLUSTER=terraform-cluster   # must match your Terraform
    export ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
    export DOMAIN=samuelnartey.cloud           # use a domain you own
    ```

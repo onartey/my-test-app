@@ -1,0 +1,21 @@
+nodeSets:
+  - name: default
+    count: 1
+    config:
+      node.store.allow_mmap: false
+    podTemplate:
+      spec:
+        containers:
+          - name: elasticsearch
+            resources:
+              requests: { memory: 1Gi, cpu: 250m }
+              limits: { memory: 1Gi }
+    volumeClaimTemplates:
+      - metadata:
+          name: elasticsearch-data
+        spec:
+          accessModes: [ReadWriteOnce]
+          storageClassName: ebs-gp3
+          resources:
+            requests:
+              storage: 10Gi
