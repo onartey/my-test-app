@@ -1,0 +1,17 @@
+# This StorageClass tells Kubernetes how to automatically create storage on AWS.
+# When an application requests it through a PersistentVolumeClaim (PVC), the
+# EBS CSI driver creates an encrypted gp3 disk in the same Availability Zone
+# as the Pod. It is the default class, and deleting the claim also deletes
+# the disk and its data.
+apiVersion: storage.k8s.io/v1   # The Kubernetes API group and version that StorageClass belongs to
+kind: StorageClass              # The type of object: a "template" describing how to create storage
+metadata:                       # Information that identifies the object
+  name: ebs-gp3                 # The name you use to request this kind of storage
+  annotations:                  # Extra settings or notes attached to the object
+    storageclass.kubernetes.io/is-default-class: "true"   # Use this class when a storage request doesn't name one
+provisioner: ebs.csi.aws.com    # The plugin that creates the disk: the AWS EBS CSI driver
+parameters:                     # Settings passed to that driver when it creates a disk
+  type: gp3                     # The EBS volume type: gp3, a general-purpose SSD
+  encrypted: "true"             # Encrypt the data stored on the disk
+reclaimPolicy: Delete           # When the storage claim is deleted, delete the volume and its data too
+volumeBindingMode: WaitForFirstConsumer   # Don't create the disk until a Pod that needs it is being scheduled

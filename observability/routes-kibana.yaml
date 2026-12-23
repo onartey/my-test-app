@@ -1,0 +1,23 @@
+# Summary: makes Kibana reachable at https://kibana.devopsdock.site through an AWS
+# Application Load Balancer (ALB), with traffic to Kibana also sent over HTTPS.
+
+apiVersion: gateway.networking.k8s.io/v1        # Gateway API group and version
+kind: HTTPRoute                                 # A rule for routing web traffic to a Service
+metadata: { name: kibana-route, namespace: logging }   # The route's name and the namespace it lives in
+spec:                                           # The desired behaviour of the route
+  hostnames: ["kibana.devopsdock.site"]         # Only match requests for this domain
+  parentRefs: [{ name: app-alb-gateway, namespace: default, sectionName: https }]   # Attach to the "https" listener of this Gateway
+  rules:                                        # What to do with matching requests
+    - backendRefs: [{ name: eck-kibana-kb-http, port: 5601 }]   # Send them to the Kibana Service on port 5601
+---                                             # Separates two objects in one file
+apiVersion: gateway.k8s.aws/v1                  # AWS-specific extension to the Gateway API
+kind: TargetGroupConfiguration                  # Customises the ALB target group (where the ALB sends traffic)
+metadata: { name: kibana-tg-config, namespace: logging }   # The configuration's name and namespace
+spec:                                           # The desired settings
+  targetReference: { name: eck-kibana-kb-http } # The Service these settings apply to
+  defaultConfiguration:                         # Settings applied by default
+    targetType: ip                              # Send traffic straight to Pod IP addresses
+    protocol: HTTPS                             # ECK serves Kibana over TLS, so the ALB must use HTTPS
+    healthCheckConfig:                          # How the ALB checks that Kibana is healthy
+      healthCheckProtocol: HTTPS                # Run the check over HTTPS
+      healthCheckPath: /login                   # Request the login page; a successful reply means healthy

@@ -1,0 +1,58 @@
+# Summary: runs Filebeat on every node to collect container logs, label them with
+# Kubernetes, cloud and server details, and send them to Elasticsearch.
+
+version: 9.3.0                  # Filebeat version
+type: filebeat                  # Which Beat (data shipper) to run
+elasticsearchRef: { name: eck-elasticsearch, namespace: logging }   # The Elasticsearch cluster that receives the logs
+
+daemonSet:                      # Run one Filebeat Pod on each eligible node
+  podTemplate:                  # Blueprint for those Pods
+    spec:                       # Pod settings
+      serviceAccount: elastic-beat-filebeat   # Identity the Pod uses (the Pod spec's standard field is serviceAccountName)
+      automountServiceAccountToken: true      # Give the Pod a token to talk to the Kubernetes API
+      dnsPolicy: ClusterFirstWithHostNet      # Keep cluster DNS working while using the host network
+      hostNetwork: true                       # Share the node's network
+      containers:                             # Containers in the Pod
+        - name: filebeat                      # The Filebeat container
+          securityContext: { runAsUser: 0 }   # Run as root so it can read the node's log files
+          env:                                # Environment variables
+            - name: NODE_NAME                 # Holds the name of the current node
+              valueFrom: { fieldRef: { fieldPath: spec.nodeName } }   # Filled in by Kubernetes
+          volumeMounts:                       # Where volumes appear inside the container
+            - { name: varlogcontainers, mountPath: /var/log/containers }   # Container log links
+            - { name: varlogpods, mountPath: /var/log/pods }               # The actual log files
+      volumes:                                # Storage made available to the Pod
+        - { name: varlogcontainers, hostPath: { path: /var/log/containers } }   # Folder from the node
+        - { name: varlogpods, hostPath: { path: /var/log/pods } }               # Folder from the node
+
+config:                         # Filebeat's own settings
+  filebeat:
+    autodiscover:               # Detect containers automatically as they start and stop
+      providers:                # Sources of discovery information
+        - type: kubernetes      # Discover through Kubernetes
+          node: ${NODE_NAME}    # Only watch Pods on this node
+          hints:                # Let Pod annotations customise log collection
+            enabled: true       # Turn hints on
+            default_config:     # Used when a Pod gives no instructions
+              type: filestream  # Read log files line by line
+              id: kubernetes-container-logs-${data.kubernetes.container.id}   # Unique ID per container
+              paths: ["/var/log/containers/*${data.kubernetes.container.id}.log"]   # That container's log file
+              parsers: [{ container: {} }]    # Decode the container log format
+              prospector.scanner: { fingerprint.enabled: true, symlinks: true }   # Identify files by content and follow links
+              file_identity.fingerprint: {}   # Track reading progress using that fingerprint
+  processors:                   # Add extra information to each log entry
+    - add_cloud_metadata: {}    # Cloud details, such as region and instance
+    - add_host_metadata: {}     # Server details, such as hostname and operating system
+
+serviceAccount: { name: elastic-beat-filebeat, namespace: logging }   # Create the Pod's identity
+clusterRole:                    # Permissions that apply across the whole cluster
+  name: elastic-beat-autodiscover   # Name of the permission set
+  rules:                        # What is allowed (get, watch and list are read-only)
+    - { apiGroups: [""], resources: [events, pods, namespaces, nodes], verbs: [get, watch, list] }   # Core objects
+    - { apiGroups: [apps], resources: [replicasets], verbs: [get, watch, list] }   # ReplicaSets
+    - { apiGroups: [batch], resources: [jobs], verbs: [get, watch, list] }         # Jobs
+clusterRoleBinding:             # Grants the permissions to the identity
+  name: elastic-beat-autodiscover-binding   # Name of the binding
+  subjects:                     # Who receives the permissions
+    - { kind: ServiceAccount, name: elastic-beat-filebeat, namespace: logging }
+  roleRef: { kind: ClusterRole, name: elastic-beat-autodiscover, apiGroup: rbac.authorization.k8s.io }   # Which permissions they receive

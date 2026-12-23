@@ -9,7 +9,7 @@ apiVersion: gateway.networking.k8s.io/v1  # which Kubernetes API this uses
 kind: HTTPRoute                           # a rule for directing web traffic
 metadata: { name: grafana-route, namespace: monitoring }  # the rule's name and where it lives
 spec:                                     # the details
-  hostnames: ["grafana.devopsdock.site"]  # web address for Grafana
+  hostnames: ["grafana.samuelnartey.cloud"]  # web address for Grafana
   parentRefs: [{ name: app-alb-gateway, namespace: default, sectionName: https }]  # use the existing front door's HTTPS entrance
   rules:                                  # what to do with visitors
     - backendRefs: [{ name: kube-prometheus-stack-grafana, port: 80 }]  # send them to Grafana
